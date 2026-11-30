@@ -64,7 +64,7 @@ COST_UPSCALE_ONLY = 1
 COST_60_UPSCALE = 2
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
-MAX_CONCURRENT_JOBS = 2
+MAX_CONCURRENT_JOBS = 1
 TIKTOK_BITRATE_K = 15000
 
 if not BOT_TOKEN:
@@ -146,7 +146,7 @@ def force_join_kb() -> InlineKeyboardMarkup:
 
 
 async def boost_for_tiktok(video_bytes: bytes, target_fps: Optional[int] = None) -> bytes:
-    """إعادة إخراج الفيديو بمعدل بت 15000k وتوافق عالٍ مع تيك توك مع رجوع آمن عند أي تعثر."""
+    """إعادة إخراج الفيديو بمعدل بت ثابت وتوافق عالٍ مع تيك توك دون تغيير توقيت الفريمات."""
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             in_path = os.path.join(tmpdir, "input.mp4")
@@ -177,22 +177,14 @@ async def boost_for_tiktok(video_bytes: bytes, target_fps: Optional[int] = None)
                 bufsize,
                 "-pix_fmt",
                 "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                out_path,
             ]
-
-            if target_fps:
-                cmd.extend(["-r", str(target_fps)])
-
-            cmd.extend(
-                [
-                    "-movflags",
-                    "+faststart",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    out_path,
-                ]
-            )
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -1391,9 +1383,9 @@ async def handle_process_choice(callback: CallbackQuery):
         sent = False
         if final_video_bytes:
             try:
-                await bot.send_video(
+                await bot.send_document(
                     chat_id=callback.message.chat.id,
-                    video=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
+                    document=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=rate_kb,
@@ -1401,9 +1393,9 @@ async def handle_process_choice(callback: CallbackQuery):
                 sent = True
             except Exception:
                 try:
-                    await bot.send_document(
+                    await bot.send_video(
                         chat_id=callback.message.chat.id,
-                        document=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
+                        video=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
                         caption=caption,
                         parse_mode="HTML",
                         reply_markup=rate_kb,
