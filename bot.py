@@ -35,12 +35,12 @@ FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
 SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_store")
 
 # ====== إعدادات الباقة وحماية الربح ======
-FREE_TRIAL_CREDITS = 1      # 1 تجربة مجانية للمستخدم الجديد (60 FPS)
-FREE_MAX_DURATION = 7       # أقصى مدة للتجربة المجانية (7 ثواني)
-PAID_MAX_DURATION = 15      # أقصى مدة للمشترك (15 ثانية)
+FREE_TRIAL_CREDITS = 1      # 1 تجربة مجانية للمستخدم الجديد
+MAX_DURATION = 30           # الحد الأقصى للجميع (30 ثانية)
+SHORT_VIDEO_LIMIT = 15      # حتى 15 ثانية (تكلفة عادية)، 16-30 ثانية (ضعف التكلفة)
 MAX_FILE_SIZE_MB = 20       # حد تليجرام للبوتات
-COST_60_FPS = 1             # تكلفة 60 فريم
-COST_60_UPSCALE = 2         # تكلفة 60 فريم + رفع الجودة 2x
+COST_60_FPS = 1             # تكلفة 60 فريم (حتى 15 ثانية)
+COST_60_UPSCALE = 2         # تكلفة 60 فريم + جودة 2x (حتى 15 ثانية)
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -157,10 +157,9 @@ def main_menu_kb() -> InlineKeyboardMarkup:
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     user = await get_or_create_user(message.from_user.id)
-    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
 
     trial_note = (
-        "🎁 **لديك تجربة مجانية واحدة لرفع الفريمات إلى 60 FPS!**\n\n"
+        "🎁 **لديك تجربة مجانية واحدة لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية)!**\n\n"
         if not user["is_paid"] and user["credits"] > 0
         else ""
     )
@@ -170,7 +169,7 @@ async def cmd_start(message: Message, state: FSMContext):
         f"{trial_note}"
         "أرسل أي مقطع فيديو مباشرة وسأرفع لك الفريمات إلى **60 FPS** مع خيار **رفع الجودة 2x** بنعومة حقيقية.\n\n"
         f"• رصيدك الحالي: **{user['credits']} تحسين**\n"
-        f"• أقصى مدة للمقطع: **{max_sec} ثانية**\n"
+        f"• أقصى مدة للمقطع: **{MAX_DURATION} ثانية**\n"
         f"• رقم حسابك (ID): `{message.from_user.id}`"
     )
     await message.answer(text, parse_mode="Markdown", reply_markup=main_menu_kb())
@@ -180,13 +179,12 @@ async def cmd_start(message: Message, state: FSMContext):
 async def cb_balance(callback: CallbackQuery):
     user = await get_or_create_user(callback.from_user.id)
     plan = "مشترك ⭐" if user["is_paid"] else "تجربة مجانية"
-    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
     await callback.message.answer(
         f"📊 **معلومات حسابك:**\n"
         f"• الباقة: **{plan}**\n"
         f"• الرصيد المتبقي: **{user['credits']} تحسين**\n"
         f"• المقاطع المعالجة: **{user['total_processed']}**\n"
-        f"• الحد الأقصى للمقطع: **{max_sec} ثانية**\n"
+        f"• الحد الأقصى للمقطع: **{MAX_DURATION} ثانية**\n"
         f"• الآيدي: `{callback.from_user.id}`",
         parse_mode="Markdown",
     )
@@ -201,11 +199,10 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>3$</b>  ⬅️  <b>3 تحسينات</b>\n"
         "• <b>5$</b>  ⬅️  <b>6 تحسينات</b>\n"
         "• <b>10$</b> ⬅️  <b>13 تحسين</b>\n"
-        "• <b>20$</b> ⬅️  <b>30 تحسين</b> 🔥 (الأفضل قيمة)\n\n"
-        "✨ <b>مميزات الاشتراك:</b>\n"
-        "• رفع الفريمات إلى <b>60 FPS</b> (1 تحسين) أو <b>60 FPS + جودة 2x</b> (2 تحسين).\n"
-        f"• مدة مقطع تصل إلى <b>{PAID_MAX_DURATION} ثانية</b>.\n"
-        "• جودة أصلية بدون ضغط وأولوية في المعالجة.\n\n"
+        "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (الأفضل قيمة)\n\n"
+        "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1 تحسين) | <b>جودة 2x</b> (2 تحسين)\n"
+        "• من 16 إلى 30 ثانية: <b>60 FPS</b> (2 تحسين) | <b>جودة 2x</b> (4 تحسينات)\n\n"
         f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: @{support_handle}\n"
         f"وأرسل رقم حسابك: <code>{callback.from_user.id}</code>"
     )
@@ -263,7 +260,7 @@ async def process_redeem(message: Message, raw_code: str):
         f"✅ **تم تفعيل الكود بنجاح!**\n"
         f"• تمت إضافة: **+{credits} تحسين**\n"
         f"• رصيدك الحالي: **{new_row['credits']} تحسين**\n"
-        f"• الحد الأقصى للمقطع أصبح: **{PAID_MAX_DURATION} ثانية**\n\n"
+        f"• الحد الأقصى للمقطع: **{MAX_DURATION} ثانية**\n\n"
         "أرسل أول مقطع لك الآن 🚀",
         parse_mode="Markdown",
     )
@@ -296,7 +293,7 @@ def is_admin(user_id: int) -> bool:
 async def cmd_gen(message: Message, command: CommandObject):
     if not is_admin(message.from_user.id):
         return
-    credits = 30
+    credits = 28
     if command.args and command.args.strip().isdigit():
         credits = int(command.args.strip())
 
@@ -316,7 +313,7 @@ async def cmd_add(message: Message, command: CommandObject):
     if not is_admin(message.from_user.id):
         return
     if not command.args or len(command.args.split()) < 2:
-        await message.answer("الاستخدام: `/add آيدي_العميل 30`", parse_mode="Markdown")
+        await message.answer("الاستخدام: `/add آيدي_العميل 28`", parse_mode="Markdown")
         return
 
     parts = command.args.split()
@@ -395,17 +392,16 @@ async def handle_video(message: Message):
         )
         return
 
-    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
     duration = video.duration or 0
-    if duration > max_sec:
-        extra_note = (
-            "\n💎 اشترك الآن لرفع الحد إلى 15 ثانية!" if not user["is_paid"] else ""
-        )
+    if duration > MAX_DURATION:
         await message.answer(
-            f"⚠️ مدة المقطع ({duration} ثانية) أطول من الحد المسموح لباقتك ({max_sec} ثانية).{extra_note}",
-            reply_markup=main_menu_kb() if not user["is_paid"] else None,
+            f"⚠️ مدة المقطع ({duration} ثانية) أطول من الحد الأقصى المسموح ({MAX_DURATION} ثانية)."
         )
         return
+
+    multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
+    cost_60 = COST_60_FPS * multiplier
+    cost_2x = COST_60_UPSCALE * multiplier
 
     token = secrets.token_hex(4)
     pending_videos[token] = {
@@ -418,20 +414,27 @@ async def handle_video(message: Message):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🚀 60 FPS ({COST_60_FPS} تحسين)",
+                    text=f"🚀 60 FPS ({cost_60} تحسين)",
                     callback_data=f"proc:fps60:{token}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text=f"✨ 60 FPS + جودة 2x ({COST_60_UPSCALE} تحسين)",
+                    text=f"✨ 60 FPS + جودة 2x ({cost_2x} تحسين)",
                     callback_data=f"proc:upscale2x:{token}",
                 ),
             ],
         ]
     )
+
+    duration_note = (
+        f"\n⏱️ مدة المقطع **{duration} ثانية** (أطول من 15 ثانية = ضعف التكلفة)."
+        if multiplier == 2
+        else f"\n⏱️ مدة المقطع: **{duration} ثانية**."
+    )
+
     await message.reply(
-        f"🎬 اختر نوع التحسين المطلوب (رصيدك الحالي: **{user['credits']}**):",
+        f"🎬 اختر نوع التحسين المطلوب (رصيدك الحالي: **{user['credits']}**):{duration_note}",
         parse_mode="Markdown",
         reply_markup=kb,
     )
@@ -440,26 +443,9 @@ async def handle_video(message: Message):
 @router.callback_query(F.data.startswith("proc:"))
 async def handle_process_choice(callback: CallbackQuery):
     _, mode, token = callback.data.split(":")
-    if mode == "upscale2x":
-        upscale_factor = 2
-        cost = COST_60_UPSCALE
-        mode_label = "60 FPS + جودة 2x"
-    else:
-        upscale_factor = 1
-        cost = COST_60_FPS
-        mode_label = "60 FPS"
-
     user_id = callback.from_user.id
-    user = await get_or_create_user(user_id)
 
-    if mode == "upscale2x" and not user["is_paid"] and user["credits"] < cost:
-        await callback.answer(
-            "التجربة المجانية تدعم 60 FPS فقط. اشترك لتفعيل جودة 2x!",
-            show_alert=True,
-        )
-        return
-
-    job = pending_videos.pop(token, None)
+    job = pending_videos.get(token)
     if not job or job["user_id"] != user_id:
         await callback.answer("انتهت صلاحية هذا الطلب، أرسل الفيديو من جديد.", show_alert=True)
         return
@@ -468,16 +454,41 @@ async def handle_process_choice(callback: CallbackQuery):
         await callback.answer("عندك مقطع قيد المعالجة حالياً، انتظر يخلص.", show_alert=True)
         return
 
+    multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
+    if mode == "upscale2x":
+        upscale_factor = 2
+        cost = COST_60_UPSCALE * multiplier
+        mode_label = "60 FPS + جودة 2x"
+    else:
+        upscale_factor = 1
+        cost = COST_60_FPS * multiplier
+        mode_label = "60 FPS"
+
+    user = await get_or_create_user(user_id)
+    if user["credits"] < cost:
+        if not user["is_paid"] and user["credits"] == 1:
+            await callback.answer(
+                f"رصيدك المجاني (1 تحسين) يكفي لمقطع حتى 15 ثانية على 60 FPS فقط. اشترك أو أرسل مقطعاً أقصر!",
+                show_alert=True,
+            )
+        else:
+            await callback.answer(
+                f"رصيدك الحالي ({user['credits']}) غير كافٍ، هذا الخيار يحتاج {cost} تحسين.",
+                show_alert=True,
+            )
+        return
+
     ok = await deduct_credits(user_id, cost)
     if not ok:
         await callback.answer(f"رصيدك غير كافٍ (تحتاج {cost} تحسين).", show_alert=True)
         return
 
+    pending_videos.pop(token, None)
     active_jobs.add(user_id)
     await callback.answer()
     status_msg = await callback.message.edit_text(
         f"⏳ **جاري المعالجة ({mode_label}) بالذكاء الاصطناعي...**\n"
-        "يرجى الانتظار قليلاً (يستغرق عادةً 20–90 ثانية).",
+        "يرجى الانتظار قليلاً (يستغرق عادةً 30–120 ثانية حسب مدة المقطع).",
         parse_mode="Markdown",
     )
 
