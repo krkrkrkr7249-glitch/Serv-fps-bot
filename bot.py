@@ -34,13 +34,14 @@ def send_welcome(message):
         "أرسل أي صورة (أو أرسلها كملف لأعلى دقة) واختر:\n"
         "• **Super HD ✨** (تصفية وإبراز الملامح والتفاصيل بوضوح خارق)\n"
         "• **Vivid 4K 💎** (توضيح 4K + حيوية ألوان وتباين عميق)\n"
-        "• **Dramatic 🎬** (تباين سينمائي فخم)\n\n"
+        "• **Dramatic 🎬** (تباين سينمائي فخم)\n"
+        "• **Soft Glow 🌟** (إضاءة ناعمة وصافية)\n\n"
         "🎬 **للفيديوهات:**\n"
         "أرسل أي مقطع لرفعه إلى **60/120 فريم** أو **4K حقيقية**.",
         parse_mode="Markdown"
     )
 
-# ================= معالجة الصور (توضيح خارق مثل Super HD في إنستغرام) =================
+# ================= معالجة الصور (توضيح خارق متوافق 100% مع FFmpeg) =================
 def build_photo_keyboard():
     markup = InlineKeyboardMarkup()
     markup.row(
@@ -71,30 +72,24 @@ def process_photo(call):
         bot.answer_callback_query(call.id, "انتهت صلاحية الرسالة، أرسل الصورة مجدداً.")
         return
 
-    # سلسلة فلاتر متعددة المراحل:
-    # 1. مضاعفة الدقة بخوارزمية Lanczos
-    # 2. إزالة غباش الضغط (hqdn3d)
-    # 3. إبراز التفاصيل الدقيقة والملامح (unsharp مزدوج: حدة دقيقة + تباين موضعي Clarity)
-    # 4. ضبط المنحنيات والحيوية (curves + vibrance)
     effects_map = {
         "superhd": (
             "Super HD ✨",
             "scale=iw*2:-1:flags=lanczos,"
-            "hqdn3d=1.8:1.8:4:4,"
+            "hqdn3d=1.6:1.6:4:4,"
             "unsharp=3:3:1.15:3:3:0.0,"
             "unsharp=13:13:0.35:13:13:0.0,"
             "curves=all='0/0 0.25/0.23 0.75/0.78 1/1',"
-            "vibrance=intensity=0.18"
+            "eq=contrast=1.05:saturation=1.12"
         ),
         "vivid4k": (
             "Vivid 4K 💎",
             "scale=iw*2:-1:flags=lanczos,"
-            "hqdn3d=1.5:1.5:3:3,"
+            "hqdn3d=1.4:1.4:3:3,"
             "unsharp=3:3:1.25:3:3:0.0,"
             "unsharp=13:13:0.42:13:13:0.0,"
             "curves=all='0/0 0.22/0.19 0.78/0.82 1/1',"
-            "vibrance=intensity=0.35,"
-            "eq=saturation=1.12:brightness=0.01"
+            "eq=contrast=1.08:saturation=1.24:brightness=0.01"
         ),
         "dramatic": (
             "Dramatic 🎬",
@@ -107,10 +102,10 @@ def process_photo(call):
         "glow": (
             "Soft Glow 🌟",
             "scale=iw*2:-1:flags=lanczos,"
-            "hqdn3d=2.2:2.2:5:5,"
+            "hqdn3d=2.0:2.0:5:5,"
             "unsharp=3:3:0.85:3:3:0.0,"
             "curves=all='0/0.02 0.5/0.53 1/1',"
-            "vibrance=intensity=0.22"
+            "eq=contrast=1.03:saturation=1.14:brightness=0.02"
         )
     }
 
@@ -124,7 +119,7 @@ def process_photo(call):
 
     file_id = orig_msg.photo[-1].file_id if orig_msg.photo else orig_msg.document.file_id
     in_img = f"in_{file_id}.jpg"
-    out_img = f"out_{effect}_{file_id}.png"
+    out_img = f"out_{effect}_{file_id}.jpg"
 
     try:
         file_info = bot.get_file(file_id)
@@ -132,8 +127,8 @@ def process_photo(call):
         with open(in_img, 'wb') as f:
             f.write(downloaded)
 
-        cmd = ["ffmpeg", "-y", "-i", in_img, "-vf", vf_filter, out_img]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = ["ffmpeg", "-y", "-i", in_img, "-vf", vf_filter, "-q:v", "1", out_img]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         with open(out_img, 'rb') as img_file:
             bot.send_photo(
@@ -145,7 +140,8 @@ def process_photo(call):
             )
         bot.delete_message(call.message.chat.id, call.message.message_id)
 
-    except Exception:
+    except Exception as e:
+        print(f"Photo Error: {e}")
         bot.edit_message_text("❌ تعذرت معالجة الصورة، حاول مرة أخرى.", chat_id=call.message.chat.id, message_id=call.message.message_id)
     finally:
         for p in [in_img, out_img]:
@@ -256,7 +252,8 @@ def process_video(call):
                 )
         bot.delete_message(call.message.chat.id, call.message.message_id)
 
-    except Exception:
+    except Exception as e:
+        print(f"Video Error: {e}")
         bot.edit_message_text(
             "❌ تعذرت المعالجة، جرب مقطعاً أقصر.",
             chat_id=call.message.chat.id,
