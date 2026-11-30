@@ -62,10 +62,12 @@ MAX_FILE_SIZE_MB = 20
 COST_60_FPS = 1
 COST_UPSCALE_ONLY = 1
 COST_CLARITY_ONLY = 1
+TIKTOK_REWARD_CREDITS = 5
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
 MAX_CONCURRENT_JOBS = 2
 CLARITY_STRENGTH = 0.35
+PENDING_TTL_SECONDS = 600
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -93,6 +95,7 @@ maintenance_mode: bool = False
 class BotStates(StatesGroup):
     waiting_code = State()
     waiting_broadcast = State()
+    waiting_tiktok_proof = State()
 
 
 # ====== أدوات مساعدة وسجل الأخطاء ======
@@ -141,6 +144,30 @@ def force_join_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="📢 اشترك في القناة أولاً", url=f"https://t.me/{ch}")],
             [InlineKeyboardButton(text="✅ تحقّق من الاشتراك", callback_data="check_sub")],
+        ]
+    )
+
+
+def cleanup_pending_videos():
+    now = time.monotonic()
+    expired = [
+        k for k, v in pending_videos.items()
+        if now - v.get("created_at", now) > PENDING_TTL_SECONDS
+    ]
+    for k in expired:
+        pending_videos.pop(k, None)
+
+
+def build_video_options_kb(token: str, multiplier: int) -> InlineKeyboardMarkup:
+    c60 = COST_60_FPS * multiplier
+    c_up = COST_UPSCALE_ONLY * multiplier
+    c_clear = COST_CLARITY_ONLY * multiplier
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🚀 60 FPS ({c60} تحسين)", callback_data=f"proc:fps60:{token}")],
+            [InlineKeyboardButton(text=f"🔍 رفع الجودة 2x فقط ({c_up} تحسين)", callback_data=f"proc:up2x:{token}")],
+            [InlineKeyboardButton(text=f"✨ توضيح وتفاصيل DLSS Style ({c_clear} تحسين)", callback_data=f"proc:clarity:{token}")],
+            [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
         ]
     )
 
@@ -394,19 +421,20 @@ async def on_error(event: ErrorEvent):
 # ====== القوائم والأزرار المرتبة ======
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text="💎 باقات المتجر والاشتراك", callback_data="menu_sub")],
+        [InlineKeyboardButton(text="💎 باقات سيرف (SERV)", callback_data="menu_sub")],
         [
+            InlineKeyboardButton(text="🎬 مقطع تيك توك (+5)", callback_data="menu_tiktok_reward"),
             InlineKeyboardButton(text="🔑 تفعيل كود", callback_data="menu_redeem"),
+        ],
+        [
             InlineKeyboardButton(text="📊 رصيدي وحسابي", callback_data="menu_balance"),
-        ],
-        [
             InlineKeyboardButton(text="🎁 دعوة أصدقاء", callback_data="menu_ref"),
-            InlineKeyboardButton(text="📅 مكافأة يومية", callback_data="menu_daily"),
         ],
         [
+            InlineKeyboardButton(text="📅 مكافأة يومية", callback_data="menu_daily"),
             InlineKeyboardButton(text="🗂️ سجل مقاطعي", callback_data="menu_history"),
-            InlineKeyboardButton(text="📱 شرح الحفظ (آيفون/أندرويد)", callback_data="menu_help"),
         ],
+        [InlineKeyboardButton(text="📱 شرح الحفظ (آيفون/أندرويد)", callback_data="menu_help")],
     ]
     if is_admin(user_id):
         rows.append([InlineKeyboardButton(text="🛠️ لوحة تحكم الأدمن", callback_data="admin_panel")])
@@ -450,19 +478,20 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         return
 
     trial_note = (
-        "🎁 <b>تجربة مجانية متاحة:</b> 1 تحسين لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية).\n\n"
+        "🎁 <b>تجربة مجانية متاحة:</b> 1 تحسين لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية).\n"
+        f"🎬 أو احصل على <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b> بنشر مقطع تيك توك عن البوت.\n\n"
         if not user["is_paid"] and user["credits"] > 0
         else ""
     )
 
     text = (
-        "✨ <b>متجر SERV — بوت رفع الفريمات والجودة (Topaz AI)</b>\n"
+        "✨ <b>متجر سيرف (SERV) — رفع الفريمات والجودة (Topaz AI)</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{trial_note}"
         "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
         "• <b>60 FPS</b> لحركة ناعمة\n"
-        "• <b>جودة 2x</b> لتصفية التفاصيل\n"
-        "• <b>توضيح وتفاصيل</b> لإبراز الحواف والإضاءة\n\n"
+        "• <b>رفع الجودة 2x فقط</b> لتصفية التفاصيل\n"
+        "• <b>توضيح وتفاصيل DLSS Style</b> لإبراز الحواف والإضاءة\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
         f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
@@ -478,13 +507,58 @@ async def cb_check_sub(callback: CallbackQuery):
         await callback.answer("لم تشترك في القناة بعد!", show_alert=True)
 
 
+@router.callback_query(F.data == "menu_tiktok_reward")
+async def cb_tiktok_reward(callback: CallbackQuery, state: FSMContext):
+    support_handle = SUPPORT_USER.lstrip("@")
+    await state.set_state(BotStates.waiting_tiktok_proof)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📩 التواصل مع الدعم", url=f"https://t.me/{support_handle}")],
+        ]
+    )
+    await callback.message.answer(
+        f"🎬 <b>مكافأة مقطع تيك توك (+{TIKTOK_REWARD_CREDITS} تحسينات)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"1️⃣ انشر مقطعاً على <b>تيك توك</b> يوضّح تجربة البوت أو النتيجة واذكر فيه <b>سيرف (SERV)</b>.\n"
+        "2️⃣ أرسل <b>رابط المقطع المنشور</b> هنا الآن ليتم إرساله للإدارة واعتماد رصيدك بعد التحقق.\n\n"
+        "💡 <i>أرسل الرابط مباشرة في رسالة، أو أرسل /start للإلغاء.</i>",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_tiktok_proof)
+async def handle_tiktok_proof(message: Message, state: FSMContext):
+    await state.clear()
+    proof_text = (message.text or message.caption or "").strip()
+    if not proof_text:
+        await message.answer("⚠️ أرسل رابط مقطع تيك توك نصياً لرفعه للإدارة.")
+        return
+
+    uid = message.from_user.id
+    uname = f"@{message.from_user.username}" if message.from_user.username else "بدون يوزر"
+    await notify_admin(
+        f"🎬 <b>طلب مكافأة مقطع تيك توك (+{TIKTOK_REWARD_CREDITS}):</b>\n"
+        f"• المستخدم: {uname} | <code>{uid}</code>\n"
+        f"• الرابط/التفاصيل: <code>{proof_text[:500]}</code>\n\n"
+        f"⚡ للاعتماد السريع: <code>/add {uid} {TIKTOK_REWARD_CREDITS}</code>"
+    )
+    await message.answer(
+        "✅ <b>تم إرسال رابط مقطعك للإدارة للمراجعة!</b>\n"
+        f"بعد التحقق من نشر المقطع سيتم إضافة <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b> لحسابك.",
+        parse_mode="HTML",
+        reply_markup=main_menu_kb(uid),
+    )
+
+
 @router.callback_query(F.data == "menu_balance")
 async def cb_balance(callback: CallbackQuery):
     user, _ = await get_or_create_user(callback.from_user.id)
-    plan = "مشترك ⭐" if user["is_paid"] else "تجربة مجانية"
-    low_alert = "\n⚠️ <b>تنبيه:</b> تبقى لك تحسين واحد فقط، جهّز باقتك من زر الباقات." if user["credits"] == 1 else ""
+    plan = "مفعّل ⭐" if user["is_paid"] else "تجربة مجانية"
+    low_alert = "\n⚠️ <b>تنبيه:</b> تبقى لك تحسين واحد فقط، جهّز رصيدك من زر الباقات." if user["credits"] == 1 else ""
     await callback.message.answer(
-        f"📊 <b>بطاقة حسابك في SERV</b>\n"
+        f"📊 <b>بطاقة حسابك في سيرف (SERV)</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"• الحالة: <b>{plan}</b>\n"
         f"• الرصيد المتبقي: <b>{user['credits']} تحسين</b>\n"
@@ -502,18 +576,18 @@ async def cb_subscribe(callback: CallbackQuery):
     support_handle = SUPPORT_USER.lstrip("@")
     uid = callback.from_user.id
     text = (
-        "💎 <b>باقات متجر SERV (تحويل بنكي فقط)</b>\n"
+        "💎 <b>باقات متجر سيرف (SERV) — تحويل بنكي فقط</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "• <b>3$</b>  ⬅️  <b>3 تحسينات</b> (~1.00$ / تحسين)\n"
         "• <b>5$</b>  ⬅️  <b>6 تحسينات</b> (~0.83$ / تحسين)\n"
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
         "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>توضيح</b> (1)\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>رفع الجودة 2x فقط</b> (1) | <b>توضيح وتفاصيل</b> (1)\n"
         "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
-        f"<code>اشتراك باقة تحسينات | الآيدي: {uid}</code>\n\n"
+        f"<code>طلب باقة تحسينات | الآيدي: {uid}</code>\n\n"
         f"📩 أرسل الإيصال مع الرسالة أعلاه إلى: @{support_handle}"
     )
     kb = InlineKeyboardMarkup(
@@ -639,7 +713,7 @@ async def cmd_gift(message: Message, command: CommandObject):
 
     user, _ = await get_or_create_user(user_id)
     if not user["is_paid"]:
-        await message.answer("⚠️ إهداء الرصيد متاح للمشتركين فقط.")
+        await message.answer("⚠️ إهداء الرصيد متاح للحسابات المفعّلة فقط.")
         return
 
     if not await deduct_credits(user_id, amount):
@@ -831,7 +905,7 @@ async def cb_admin_weekly(callback: CallbackQuery):
         f"🗓️ <b>تقرير آخر 7 أيام:</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• مستخدمون جدد: <b>{new_users_7d}</b>\n"
-        f"• حسابات مفعّلة (مدفوعة): <b>{new_paid_7d}</b>\n"
+        f"• حسابات مفعّلة: <b>{new_paid_7d}</b>\n"
         f"• مقاطع معالجة: <b>{vids_7d}</b>\n"
         f"• التقييمات: 👍 <b>{likes_7d}</b> | 👎 <b>{dislikes_7d}</b>\n"
         f"• حظروا البوت حالياً: <b>{blocked_cnt}</b>",
@@ -861,7 +935,7 @@ async def cb_admin_cmds(callback: CallbackQuery):
         "• <code>/gen 28</code> — توليد كود واحد\n"
         "• <code>/genbulk 20 3</code> — توليد 20 كود بـ 3 تحسينات (لسلة)\n"
         "• <code>/gencoupon 5 10 24</code> — كوبون عرض (5 تحسينات، 10 أشخاص، 24 ساعة)\n"
-        "• <code>/add الآيدي 28</code> — إضافة رصيد مباشر\n"
+        "• <code>/add الآيدي 5</code> — إضافة رصيد مباشر (مناسب لمكافأة تيك توك أو الباقات)\n"
         "• <code>/user الآيدي</code> — فحص حساب مستخدم\n"
         "• <code>/ban الآيدي</code> | <code>/unban الآيدي</code> — حظر / فك حظر\n"
         "• <code>/stats</code> — الإحصائيات",
@@ -970,7 +1044,7 @@ async def send_stats(chat_id: int):
         chat_id,
         f"📈 <b>إحصائيات البوت:</b>\n"
         f"• إجمالي المستخدمين: <b>{users_count}</b>\n"
-        f"• المشتركين: <b>{paid_count}</b>\n"
+        f"• الحسابات المفعّلة: <b>{paid_count}</b>\n"
         f"• المقاطع المعالجة: <b>{total_vids}</b>\n"
         f"• الأكواد المتاحة: <b>{unused_codes}</b>\n"
         f"• تقييمات العملاء: 👍 <b>{likes}</b> | 👎 <b>{dislikes}</b>",
@@ -1024,7 +1098,7 @@ async def cmd_genbulk(message: Message, command: CommandObject):
     txt = "\n".join(codes).encode("utf-8")
     await message.answer_document(
         BufferedInputFile(txt, filename=f"codes_{count}x_{credits}cr.txt"),
-        caption=f"📦 تم توليد <b>{count} كود</b> (كل كود = <b>{credits} تحسين</b>) جاهزة للرفع في سلة.",
+        caption=f"📦 تم توليد <b>{count} كود</b> (كل كود = <b>{credits} تحسين</b>) جاهزة للرفع.",
         parse_mode="HTML",
     )
 
@@ -1062,7 +1136,7 @@ async def cmd_add(message: Message, command: CommandObject):
         return
     parts = (command.args or "").split()
     if len(parts) < 2:
-        await message.answer("الاستخدام: <code>/add آيدي_العميل 28</code>", parse_mode="HTML")
+        await message.answer("الاستخدام: <code>/add آيدي_العميل 5</code>", parse_mode="HTML")
         return
     try:
         target_id, credits = int(parts[0]), int(parts[1])
@@ -1100,7 +1174,7 @@ async def cmd_user_info(message: Message, command: CommandObject):
         return
     await message.answer(
         f"👤 <b>بيانات المستخدم <code>{uid}</code>:</b>\n"
-        f"• الرصيد: <b>{u['credits']}</b> | مشترك: <b>{u['is_paid']}</b>\n"
+        f"• الرصيد: <b>{u['credits']}</b> | مفعّل: <b>{u['is_paid']}</b>\n"
         f"• المقاطع: <b>{u['total_processed']}</b> | الدعوات: <b>{u['referrals_count']}</b>\n"
         f"• محظور من الإدارة: <b>{u['is_banned']}</b> | حاظر البوت: <b>{u['bot_blocked']}</b>",
         parse_mode="HTML",
@@ -1122,6 +1196,7 @@ async def cmd_ban_toggle(message: Message, command: CommandObject):
 # ====== استقبال الفيديو (فيديو عادي أو ملف Document) ======
 @router.message(F.video | F.document)
 async def handle_video(message: Message):
+    cleanup_pending_videos()
     user_id = message.from_user.id
     if not check_rate_limit(user_id):
         return
@@ -1151,7 +1226,8 @@ async def handle_video(message: Message):
 
     if user["credits"] <= 0:
         await message.answer(
-            "⚠️ <b>رصيدك انتهى (0 تحسين).</b>\nاشترك الآن بباقات تبدأ من <b>3$</b> أو ادعُ أصدقاءك لتحصل على رصيد مجاني!",
+            "⚠️ <b>رصيدك انتهى (0 تحسين).</b>\n"
+            f"اشترِ باقة من <b>سيرف (SERV)</b>، أو ادعُ أصدقاءك، أو انشر مقطع تيك توك عن البوت لتحصل على <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b>!",
             parse_mode="HTML",
             reply_markup=main_menu_kb(user_id),
         )
@@ -1167,26 +1243,14 @@ async def handle_video(message: Message):
         return
 
     multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
-    c60 = COST_60_FPS * multiplier
-    c_up = COST_UPSCALE_ONLY * multiplier
-    c_clear = COST_CLARITY_ONLY * multiplier
-
     token = secrets.token_hex(4)
     pending_videos[token] = {
         "user_id": user_id,
         "file_id": media.file_id,
         "duration": duration,
+        "multiplier": multiplier,
         "created_at": time.monotonic(),
     }
-
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 60 FPS ({c60} تحسين)", callback_data=f"proc:fps60:{token}")],
-            [InlineKeyboardButton(text=f"🔍 رفع الجودة 2x فقط ({c_up} تحسين)", callback_data=f"proc:up2x:{token}")],
-            [InlineKeyboardButton(text=f"✨ توضيح وتفاصيل DLSS Style ({c_clear} تحسين)", callback_data=f"proc:clarity:{token}")],
-            [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
-        ]
-    )
 
     dims = f"{width}x{height} | " if width and height else ""
     dur_txt = f"{duration} ثانية" if duration else "ملف أصلي (بدون ضغط)"
@@ -1197,7 +1261,7 @@ async def handle_video(message: Message):
         f"⏱️ الوقت المتوقع: <b>{est_time}</b> | رصيدك: <b>{user['credits']}</b>\n\n"
         "اختر نوع التحسين المطلوب:",
         parse_mode="HTML",
-        reply_markup=kb,
+        reply_markup=build_video_options_kb(token, multiplier),
     )
 
 
@@ -1229,19 +1293,20 @@ async def cb_rate(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("proc:"))
 async def handle_process_choice(callback: CallbackQuery):
     global consecutive_fal_errors, maintenance_mode
+    cleanup_pending_videos()
     _, mode, token = callback.data.split(":")
     user_id = callback.from_user.id
 
     job = pending_videos.get(token)
     if not job or job["user_id"] != user_id:
-        await callback.answer("انتهت صلاحية هذا الطلب، أرسل الفيديو من جديد.", show_alert=True)
+        await callback.answer("انتهت صلاحية هذا المقطع، أرسله من جديد.", show_alert=True)
         return
 
     if user_id in active_jobs:
         await callback.answer("عندك مقطع قيد المعالجة حالياً، انتظر يخلص.", show_alert=True)
         return
 
-    multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
+    multiplier = job.get("multiplier") or (2 if job["duration"] > SHORT_VIDEO_LIMIT else 1)
     is_clarity_mode = mode == "clarity"
     if mode == "up2x":
         fal_args_extra = {"upscale_factor": 2}
@@ -1265,7 +1330,7 @@ async def handle_process_choice(callback: CallbackQuery):
         await callback.answer(f"رصيدك غير كافٍ (تحتاج {cost} تحسين).", show_alert=True)
         return
 
-    pending_videos.pop(token, None)
+    job["created_at"] = time.monotonic()
     active_jobs.add(user_id)
     await callback.answer()
     status_msg = await callback.message.edit_text(
@@ -1354,9 +1419,18 @@ async def handle_process_choice(callback: CallbackQuery):
                 output_url or PURESMOOTHY_URL,
             )
 
+        c60 = COST_60_FPS * multiplier
+        c_up = COST_UPSCALE_ONLY * multiplier
+        c_clear = COST_CLARITY_ONLY * multiplier
+
         result_kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
+                [
+                    InlineKeyboardButton(text=f"🔁 60 FPS ({c60})", callback_data=f"proc:fps60:{token}"),
+                    InlineKeyboardButton(text=f"🔁 2x ({c_up})", callback_data=f"proc:up2x:{token}"),
+                ],
+                [InlineKeyboardButton(text=f"🔁 توضيح DLSS Style ({c_clear})", callback_data=f"proc:clarity:{token}")],
                 [
                     InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                     InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
@@ -1365,9 +1439,12 @@ async def handle_process_choice(callback: CallbackQuery):
         )
 
         caption = (
-            f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n"
-            f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n"
-            f"💡 إذا حاب تثبت البت على 15000 قبل الرفع في تيك توك استخدم زر PureSmoothy بالأسفل."
+            "📋 <b>تقرير المعالجة — سيرف (SERV)</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"• الوضع: <b>{mode_label}</b>\n"
+            f"• المخصوم: <b>{cost} تحسين</b> | المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n"
+            "💡 لتثبيت البت على 15000 قبل تيك توك استخدم زر PureSmoothy.\n"
+            "🔁 أزرار التجربة الأخرى على نفس المقطع تسحب رصيدها الموضح."
         )
 
         sent = False
@@ -1422,6 +1499,11 @@ async def handle_process_choice(callback: CallbackQuery):
                     [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)],
                     [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
                     [
+                        InlineKeyboardButton(text=f"🔁 60 FPS ({c60})", callback_data=f"proc:fps60:{token}"),
+                        InlineKeyboardButton(text=f"🔁 2x ({c_up})", callback_data=f"proc:up2x:{token}"),
+                    ],
+                    [InlineKeyboardButton(text=f"🔁 توضيح DLSS Style ({c_clear})", callback_data=f"proc:clarity:{token}")],
+                    [
                         InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                         InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
                     ],
@@ -1430,7 +1512,9 @@ async def handle_process_choice(callback: CallbackQuery):
             await bot.send_message(
                 chat_id=callback.message.chat.id,
                 text=(
-                    f"✅ <b>تمت المعالجة ({mode_label}) بأعلى جودة!</b>\n\n"
+                    "📋 <b>تقرير المعالجة — سيرف (SERV)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"• الوضع: <b>{mode_label}</b>\n"
                     "📦 حجم الملف أكبر من حد تليجرام بسبب الدقة العالية، اضغط الزر تحت لتحميله بدون ضغط.\n\n"
                     "📲 <b>طريقة الحفظ في جوالك:</b>\n"
                     "1️⃣ اضغط <b>تحميل الفيديو</b> بالأسفل.\n"
@@ -1438,7 +1522,7 @@ async def handle_process_choice(callback: CallbackQuery):
                     "3️⃣ افتح <b>الملفات</b> ← اضغط الفيديو ← <b>حفظ الفيديو</b> للاستوديو.\n\n"
                     "💡 لتثبيت البت على 15000 قبل تيك توك، افتح <b>PureSmoothy</b> من الزر بالأسفل.\n"
                     "⚠️ <i>احفظ المقطع الآن لأن الرابط مؤقت.</i>\n"
-                    f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
+                    f"• المخصوم: <b>{cost} تحسين</b> | المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
                 ),
                 parse_mode="HTML",
                 reply_markup=dl_kb,
