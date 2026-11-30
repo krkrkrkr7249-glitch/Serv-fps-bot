@@ -11,7 +11,6 @@ from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-import aiohttp
 import asyncpg
 import fal_client
 from aiohttp import web
@@ -63,7 +62,6 @@ MAX_FILE_SIZE_MB = 20
 COST_60_FPS = 1
 COST_UPSCALE_ONLY = 1
 COST_CLARITY_ONLY = 1
-COST_60_UPSCALE = 2
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
 MAX_CONCURRENT_JOBS = 2
@@ -464,8 +462,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
         "• <b>60 FPS</b> لحركة ناعمة\n"
         "• <b>جودة 2x</b> لتصفية التفاصيل\n"
-        "• <b>توضيح وتفاصيل</b> لإبراز الحواف والإضاءة\n"
-        "• <b>60 FPS + جودة 2x</b> لأعلى نتيجة\n\n"
+        "• <b>توضيح وتفاصيل</b> لإبراز الحواف والإضاءة\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
         f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
@@ -512,7 +509,7 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
         "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>توضيح</b> (1) | <b>60 FPS + 2x</b> (2)\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>توضيح</b> (1)\n"
         "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
@@ -1173,7 +1170,6 @@ async def handle_video(message: Message):
     c60 = COST_60_FPS * multiplier
     c_up = COST_UPSCALE_ONLY * multiplier
     c_clear = COST_CLARITY_ONLY * multiplier
-    c_both = COST_60_UPSCALE * multiplier
 
     token = secrets.token_hex(4)
     pending_videos[token] = {
@@ -1188,7 +1184,6 @@ async def handle_video(message: Message):
             [InlineKeyboardButton(text=f"🚀 60 FPS ({c60} تحسين)", callback_data=f"proc:fps60:{token}")],
             [InlineKeyboardButton(text=f"🔍 رفع الجودة 2x فقط ({c_up} تحسين)", callback_data=f"proc:up2x:{token}")],
             [InlineKeyboardButton(text=f"✨ توضيح وتفاصيل DLSS Style ({c_clear} تحسين)", callback_data=f"proc:clarity:{token}")],
-            [InlineKeyboardButton(text=f"💎 60 FPS + جودة 2x ({c_both} تحسين)", callback_data=f"proc:both:{token}")],
             [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
         ]
     )
@@ -1248,11 +1243,7 @@ async def handle_process_choice(callback: CallbackQuery):
 
     multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
     is_clarity_mode = mode == "clarity"
-    if mode == "both":
-        fal_args_extra = {"upscale_factor": 2, "target_fps": 60}
-        cost = COST_60_UPSCALE * multiplier
-        mode_label = "60 FPS + جودة 2x"
-    elif mode == "up2x":
+    if mode == "up2x":
         fal_args_extra = {"upscale_factor": 2}
         cost = COST_UPSCALE_ONLY * multiplier
         mode_label = "رفع الجودة 2x"
