@@ -188,16 +188,22 @@ async def cb_balance(callback: CallbackQuery):
 
 @router.callback_query(F.data == "menu_sub")
 async def cb_subscribe(callback: CallbackQuery):
+    support_handle = SUPPORT_USER.lstrip("@")
     text = (
-        "💎 **باقة الاشتراك — 5$ فقط**\n\n"
-        "• تحصل على **50 تحسين** بالذكاء الاصطناعي.\n"
-        "• رفع الفريمات حتى **60 FPS** (1 تحسين) أو **120 FPS** (2 تحسين).\n"
-        f"• مدة مقطع تصل إلى **{PAID_MAX_DURATION} ثانية**.\n"
+        "💎 <b>باقة الاشتراك — 5$ فقط</b>\n\n"
+        "• تحصل على <b>50 تحسين</b> بالذكاء الاصطناعي.\n"
+        "• رفع الفريمات حتى <b>60 FPS</b> (1 تحسين) أو <b>120 FPS</b> (2 تحسين).\n"
+        f"• مدة مقطع تصل إلى <b>{PAID_MAX_DURATION} ثانية</b>.\n"
         "• أولوية وسرعة عالية في المعالجة.\n\n"
-        f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: {SUPPORT_USER}\n"
-        f"وأرسل رقم حسابك: `{callback.from_user.id}`"
+        f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: @{support_handle}\n"
+        f"وأرسل رقم حسابك: <code>{callback.from_user.id}</code>"
     )
-    await callback.message.answer(text, parse_mode="Markdown")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📩 تواصل للاشتراك الآن", url=f"https://t.me/{support_handle}")]
+        ]
+    )
+    await callback.message.answer(text, parse_mode="HTML", reply_markup=kb)
     await callback.answer()
 
 
