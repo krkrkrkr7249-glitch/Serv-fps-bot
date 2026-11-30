@@ -108,6 +108,6 @@ def process_fps(call):
 if __name__ == "__main__":
     threading.Thread(target=run_health_server, daemon=True).start()
     bot.remove_webhook()
-    time.sleep(1)
+    time.sleep(6)
     print("البوت يعمل الآن...")
     bot.infinity_polling(skip_pending=True)
