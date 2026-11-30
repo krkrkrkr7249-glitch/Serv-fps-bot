@@ -5,11 +5,13 @@ import io
 import logging
 import os
 import secrets
+import tempfile
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
+import aiohttp
 import asyncpg
 import fal_client
 from aiohttp import web
@@ -60,10 +62,12 @@ SHORT_VIDEO_LIMIT = 15
 MAX_FILE_SIZE_MB = 20
 COST_60_FPS = 1
 COST_UPSCALE_ONLY = 1
+COST_CLARITY_ONLY = 1
 COST_60_UPSCALE = 2
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
 MAX_CONCURRENT_JOBS = 2
+CLARITY_STRENGTH = 0.35
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -141,6 +145,59 @@ def force_join_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="✅ تحقّق من الاشتراك", callback_data="check_sub")],
         ]
     )
+
+
+async def enhance_clarity_tiktok(video_bytes: bytes, strength: float = CLARITY_STRENGTH) -> bytes:
+    """توضيح التفاصيل وإبراز الحواف وتوازن الألوان عبر FFmpeg مع رجوع آمن عند أي تعثر."""
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = os.path.join(tmpdir, "in.mp4")
+            out_path = os.path.join(tmpdir, "clear_out.mp4")
+
+            with open(in_path, "wb") as f:
+                f.write(video_bytes)
+
+            vf_chain = f"cas={strength},eq=contrast=1.06:saturation=1.08:brightness=0.01"
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                in_path,
+                "-vf",
+                vf_chain,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "copy",
+                out_path,
+            ]
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                logger.warning("Clarity FFmpeg fallback: %s", stderr.decode(errors="ignore")[-250:])
+                return video_bytes
+
+            with open(out_path, "rb") as f:
+                out_bytes = f.read()
+
+            return out_bytes if out_bytes else video_bytes
+    except Exception as e:
+        logger.warning("Clarity exception fallback: %s", e)
+        return video_bytes
 
 
 # ====== قاعدة البيانات وترقيتها التلقائية ======
@@ -407,6 +464,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
         "• <b>60 FPS</b> لحركة ناعمة\n"
         "• <b>جودة 2x</b> لتصفية التفاصيل\n"
+        "• <b>توضيح وتفاصيل</b> لإبراز الحواف والإضاءة\n"
         "• <b>60 FPS + جودة 2x</b> لأعلى نتيجة\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
@@ -454,7 +512,7 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
         "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>60 FPS + 2x</b> (2)\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>توضيح</b> (1) | <b>60 FPS + 2x</b> (2)\n"
         "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
@@ -1114,6 +1172,7 @@ async def handle_video(message: Message):
     multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
     c60 = COST_60_FPS * multiplier
     c_up = COST_UPSCALE_ONLY * multiplier
+    c_clear = COST_CLARITY_ONLY * multiplier
     c_both = COST_60_UPSCALE * multiplier
 
     token = secrets.token_hex(4)
@@ -1128,7 +1187,8 @@ async def handle_video(message: Message):
         inline_keyboard=[
             [InlineKeyboardButton(text=f"🚀 60 FPS ({c60} تحسين)", callback_data=f"proc:fps60:{token}")],
             [InlineKeyboardButton(text=f"🔍 رفع الجودة 2x فقط ({c_up} تحسين)", callback_data=f"proc:up2x:{token}")],
-            [InlineKeyboardButton(text=f"✨ 60 FPS + جودة 2x ({c_both} تحسين)", callback_data=f"proc:both:{token}")],
+            [InlineKeyboardButton(text=f"✨ توضيح وتفاصيل DLSS Style ({c_clear} تحسين)", callback_data=f"proc:clarity:{token}")],
+            [InlineKeyboardButton(text=f"💎 60 FPS + جودة 2x ({c_both} تحسين)", callback_data=f"proc:both:{token}")],
             [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
         ]
     )
@@ -1187,6 +1247,7 @@ async def handle_process_choice(callback: CallbackQuery):
         return
 
     multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
+    is_clarity_mode = mode == "clarity"
     if mode == "both":
         fal_args_extra = {"upscale_factor": 2, "target_fps": 60}
         cost = COST_60_UPSCALE * multiplier
@@ -1195,6 +1256,10 @@ async def handle_process_choice(callback: CallbackQuery):
         fal_args_extra = {"upscale_factor": 2}
         cost = COST_UPSCALE_ONLY * multiplier
         mode_label = "رفع الجودة 2x"
+    elif is_clarity_mode:
+        fal_args_extra = None
+        cost = COST_CLARITY_ONLY * multiplier
+        mode_label = "توضيح وتفاصيل (DLSS Style)"
     else:
         fal_args_extra = {"upscale_factor": 1, "target_fps": 60}
         cost = COST_60_FPS * multiplier
@@ -1217,7 +1282,8 @@ async def handle_process_choice(callback: CallbackQuery):
         parse_mode="HTML",
     )
 
-    output_url = None
+    output_url: Optional[str] = None
+    clarity_bytes: Optional[bytes] = None
     async with job_semaphore:
         try:
             buf = io.BytesIO()
@@ -1226,39 +1292,50 @@ async def handle_process_choice(callback: CallbackQuery):
             buf.close()
             del buf
 
-            await status_msg.edit_text(
-                f"🚀 <b>[█████░░░░░] 50% — جاري الرفع والمعالجة بالذكاء الاصطناعي ({mode_label})...</b>",
-                parse_mode="HTML",
-            )
+            if is_clarity_mode:
+                await status_msg.edit_text(
+                    "✨ <b>[██████░░░░] 60% — جاري تطبيق التوضيح وإبراز التفاصيل...</b>",
+                    parse_mode="HTML",
+                )
+                clarity_bytes = await enhance_clarity_tiktok(video_bytes)
+                del video_bytes
+                gc.collect()
+                output_url = PURESMOOTHY_URL
+            else:
+                await status_msg.edit_text(
+                    f"🚀 <b>[█████░░░░░] 50% — جاري الرفع والمعالجة بالذكاء الاصطناعي ({mode_label})...</b>",
+                    parse_mode="HTML",
+                )
 
-            uploaded_url = await fal_client.upload_async(video_bytes, content_type="video/mp4")
-            del video_bytes
-            gc.collect()
+                uploaded_url = await fal_client.upload_async(video_bytes, content_type="video/mp4")
+                del video_bytes
+                gc.collect()
 
-            last_err = None
-            for attempt in range(2):
-                try:
-                    args = {"video_url": uploaded_url, "H264_output": True, **fal_args_extra}
-                    result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
-                    video_obj = result.get("video") if isinstance(result, dict) else None
-                    output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
-                    if output_url:
-                        break
-                    raise RuntimeError(f"Unexpected fal.ai response: {result}")
-                except Exception as err:
-                    last_err = err
-                    if attempt == 0:
-                        await asyncio.sleep(3)
-            if not output_url:
-                raise last_err
+                last_err = None
+                for attempt in range(2):
+                    try:
+                        args = {"video_url": uploaded_url, "H264_output": True, **(fal_args_extra or {})}
+                        result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
+                        video_obj = result.get("video") if isinstance(result, dict) else None
+                        output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
+                        if output_url:
+                            break
+                        raise RuntimeError(f"Unexpected fal.ai response: {result}")
+                    except Exception as err:
+                        last_err = err
+                        if attempt == 0:
+                            await asyncio.sleep(3)
+                if not output_url:
+                    raise last_err
 
-            consecutive_fal_errors = 0
+                consecutive_fal_errors = 0
 
         except Exception as e:
             logger.exception("Processing failed for user %s: %s", user_id, e)
             record_error(f"User {user_id}: {e}")
             await refund_credits(user_id, cost)
-            consecutive_fal_errors += 1
+            if not is_clarity_mode:
+                consecutive_fal_errors += 1
             await notify_admin(f"⚠️ <b>خطأ معالجة</b> للمستخدم <code>{user_id}</code>:\n<code>{str(e)[:400]}</code>")
             if consecutive_fal_errors >= 3:
                 maintenance_mode = True
@@ -1283,7 +1360,7 @@ async def handle_process_choice(callback: CallbackQuery):
                 "INSERT INTO history (user_id, mode, output_url) VALUES ($1, $2, $3) RETURNING id",
                 user_id,
                 mode_label,
-                output_url,
+                output_url or PURESMOOTHY_URL,
             )
 
         result_kb = InlineKeyboardMarkup(
@@ -1303,29 +1380,52 @@ async def handle_process_choice(callback: CallbackQuery):
         )
 
         sent = False
-        try:
-            await bot.send_video(
-                chat_id=callback.message.chat.id,
-                video=output_url,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=result_kb,
-            )
-            sent = True
-        except Exception:
+        if clarity_bytes:
             try:
                 await bot.send_video(
                     chat_id=callback.message.chat.id,
-                    video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
+                    video=BufferedInputFile(clarity_bytes, filename="serv_clarity_dlss.mp4"),
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=result_kb,
                 )
                 sent = True
             except Exception:
-                pass
+                try:
+                    await bot.send_document(
+                        chat_id=callback.message.chat.id,
+                        document=BufferedInputFile(clarity_bytes, filename="serv_clarity_dlss.mp4"),
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=result_kb,
+                    )
+                    sent = True
+                except Exception:
+                    pass
+        elif output_url:
+            try:
+                await bot.send_video(
+                    chat_id=callback.message.chat.id,
+                    video=output_url,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=result_kb,
+                )
+                sent = True
+            except Exception:
+                try:
+                    await bot.send_video(
+                        chat_id=callback.message.chat.id,
+                        video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=result_kb,
+                    )
+                    sent = True
+                except Exception:
+                    pass
 
-        if not sent:
+        if not sent and output_url:
             dl_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)],
@@ -1358,6 +1458,7 @@ async def handle_process_choice(callback: CallbackQuery):
         except Exception:
             pass
     finally:
+        clarity_bytes = None
         active_jobs.discard(user_id)
         gc.collect()
 
