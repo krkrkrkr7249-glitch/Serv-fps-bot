@@ -1,223 +1,534 @@
-import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+import asyncio
+import io
+import logging
 import os
-import time
-import queue
-import threading
-import urllib.request
+import secrets
+from typing import Optional
+
+import asyncpg
 import fal_client
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    URLInputFile,
+)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9138391163:AAHpGH7LyLBaktjS7sdSiQ3ytIxf0GalGqs")
-FAL_KEY = os.environ.get("FAL_KEY", "")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("serv-fps-bot")
 
-bot = telebot.TeleBot(BOT_TOKEN)
-task_queue = queue.Queue()
-MAX_DURATION = 15
+# ====== الإعدادات الأساسية ======
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("TOKEN")
+)
+DATABASE_URL = os.getenv("DATABASE_URL")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
+SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_plus1")
 
-# ================= سيرفر الصحة =================
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"SERV AI RIFE FPS Bot is running!")
-    def log_message(self, format, *args):
+# ====== إعدادات الباقة وحماية الربح ======
+FREE_TRIAL_CREDITS = 1      # 1 تحسين مجاني للمستخدم الجديد
+FREE_MAX_DURATION = 7       # أقصى مدة للمجاني (7 ثواني)
+PAID_MAX_DURATION = 15      # أقصى مدة للمشترك (15 ثانية)
+MAX_FILE_SIZE_MB = 20       # حد تليجرام للبوتات
+COST_60_FPS = 1             # تكلفة 60 فريم
+COST_120_FPS = 2            # تكلفة 120 فريم
+
+if not BOT_TOKEN:
+    raise RuntimeError("Missing BOT_TOKEN environment variable.")
+if not DATABASE_URL:
+    raise RuntimeError("Missing DATABASE_URL environment variable.")
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+router = Router()
+dp.include_router(router)
+
+db_pool: Optional[asyncpg.Pool] = None
+pending_videos: dict[str, dict] = {}
+active_jobs: set[int] = set()
+
+
+class RedeemState(StatesGroup):
+    waiting_code = State()
+
+
+# ====== قاعدة البيانات ======
+async def init_db():
+    global db_pool
+    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                credits INT NOT NULL DEFAULT 1,
+                is_paid BOOLEAN NOT NULL DEFAULT FALSE,
+                total_processed INT NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS codes (
+                code TEXT PRIMARY KEY,
+                credits INT NOT NULL,
+                used_by BIGINT,
+                used_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+    logger.info("Database initialized successfully.")
+
+
+async def get_or_create_user(user_id: int) -> asyncpg.Record:
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
+        if row:
+            return row
+        return await conn.fetchrow(
+            """
+            INSERT INTO users (user_id, credits, is_paid)
+            VALUES ($1, $2, FALSE)
+            RETURNING *
+            """,
+            user_id,
+            FREE_TRIAL_CREDITS,
+        )
+
+
+async def deduct_credits(user_id: int, amount: int) -> bool:
+    async with db_pool.acquire() as conn:
+        res = await conn.fetchrow(
+            """
+            UPDATE users
+            SET credits = credits - $2
+            WHERE user_id = $1 AND credits >= $2
+            RETURNING credits
+            """,
+            user_id,
+            amount,
+        )
+        return res is not None
+
+
+async def refund_credits(user_id: int, amount: int):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET credits = credits + $2 WHERE user_id = $1",
+            user_id,
+            amount,
+        )
+
+
+async def increment_processed(user_id: int):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET total_processed = total_processed + 1 WHERE user_id = $1",
+            user_id,
+        )
+
+
+# ====== القوائم والأزرار ======
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💎 الاشتراك (5$ = 50 تحسين)", callback_data="menu_sub")],
+            [
+                InlineKeyboardButton(text="🔑 تفعيل كود شحن", callback_data="menu_redeem"),
+                InlineKeyboardButton(text="📊 رصيدي", callback_data="menu_balance"),
+            ],
+        ]
+    )
+
+
+# ====== أوامر المستخدم ======
+@router.message(Command("start"))
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    user = await get_or_create_user(message.from_user.id)
+    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
+
+    text = (
+        "🎬 **أهلاً بك في بوت رفع الفريمات بالذكاء الاصطناعي (Topaz AI)**\n\n"
+        "أرسل أي مقطع فيديو مباشرة وسأرفع لك الفريمات إلى **60 FPS** أو **120 FPS** بنعومة حقيقية.\n\n"
+        f"• رصيدك الحالي: **{user['credits']} تحسين**\n"
+        f"• أقصى مدة للمقطع: **{max_sec} ثانية**\n"
+        f"• رقم حسابك (ID): `{message.from_user.id}`"
+    )
+    await message.answer(text, parse_mode="Markdown", reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data == "menu_balance")
+async def cb_balance(callback: CallbackQuery):
+    user = await get_or_create_user(callback.from_user.id)
+    plan = "مشترك ⭐" if user["is_paid"] else "تجربة مجانية"
+    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
+    await callback.message.answer(
+        f"📊 **معلومات حسابك:**\n"
+        f"• الباقة: **{plan}**\n"
+        f"• الرصيد المتبقي: **{user['credits']} تحسين**\n"
+        f"• المقاطع المعالجة: **{user['total_processed']}**\n"
+        f"• الحد الأقصى للمقطع: **{max_sec} ثانية**\n"
+        f"• الآيدي: `{callback.from_user.id}`",
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "menu_sub")
+async def cb_subscribe(callback: CallbackQuery):
+    text = (
+        "💎 **باقة الاشتراك — 5$ فقط**\n\n"
+        "• تحصل على **50 تحسين** بالذكاء الاصطناعي.\n"
+        "• رفع الفريمات حتى **60 FPS** (1 تحسين) أو **120 FPS** (2 تحسين).\n"
+        f"• مدة مقطع تصل إلى **{PAID_MAX_DURATION} ثانية**.\n"
+        "• أولوية وسرعة عالية في المعالجة.\n\n"
+        f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: {SUPPORT_USER}\n"
+        f"وأرسل رقم حسابك: `{callback.from_user.id}`"
+    )
+    await callback.message.answer(text, parse_mode="Markdown")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "menu_redeem")
+async def cb_redeem_prompt(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(RedeemState.waiting_code)
+    await callback.message.answer("🔑 أرسل كود التفعيل الآن (مثال: `SERV-XXXX-XXXX`):", parse_mode="Markdown")
+    await callback.answer()
+
+
+async def process_redeem(message: Message, raw_code: str):
+    code = raw_code.strip().upper()
+    user_id = message.from_user.id
+    await get_or_create_user(user_id)
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT * FROM codes WHERE code = $1 FOR UPDATE", code
+            )
+            if not row:
+                await message.answer("❌ الكود غير صحيح، تأكد منه وحاول مرة ثانية.")
+                return
+            if row["used_by"] is not None:
+                await message.answer("⚠️ هذا الكود تم استخدامه مسبقاً.")
+                return
+
+            credits = row["credits"]
+            await conn.execute(
+                "UPDATE codes SET used_by = $1, used_at = NOW() WHERE code = $2",
+                user_id,
+                code,
+            )
+            new_row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET credits = credits + $2, is_paid = TRUE
+                WHERE user_id = $1
+                RETURNING credits
+                """,
+                user_id,
+                credits,
+            )
+
+    await message.answer(
+        f"✅ **تم تفعيل الكود بنجاح!**\n"
+        f"• تمت إضافة: **+{credits} تحسين**\n"
+        f"• رصيدك الحالي: **{new_row['credits']} تحسين**\n"
+        f"• الحد الأقصى للمقطع أصبح: **{PAID_MAX_DURATION} ثانية**\n\n"
+        "أرسل أول مقطع لك الآن 🚀",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("redeem"))
+async def cmd_redeem(message: Message, command: CommandObject, state: FSMContext):
+    await state.clear()
+    if not command.args:
+        await state.set_state(RedeemState.waiting_code)
+        await message.answer("🔑 أرسل كود التفعيل الآن:")
+        return
+    await process_redeem(message, command.args)
+
+
+@router.message(RedeemState.waiting_code)
+async def handle_redeem_state(message: Message, state: FSMContext):
+    await state.clear()
+    if not message.text:
+        return
+    await process_redeem(message, message.text)
+
+
+# ====== أوامر الأدمن ======
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+@router.message(Command("gen"))
+async def cmd_gen(message: Message, command: CommandObject):
+    if not is_admin(message.from_user.id):
+        return
+    credits = 50
+    if command.args and command.args.strip().isdigit():
+        credits = int(command.args.strip())
+
+    code = f"SERV-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO codes (code, credits) VALUES ($1, $2)", code, credits
+        )
+    await message.answer(
+        f"🎟️ **تم توليد كود جديد ({credits} تحسين):**\n`{code}`",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("add"))
+async def cmd_add(message: Message, command: CommandObject):
+    if not is_admin(message.from_user.id):
+        return
+    if not command.args or len(command.args.split()) < 2:
+        await message.answer("الاستخدام: `/add آيدي_العميل 50`", parse_mode="Markdown")
+        return
+
+    parts = command.args.split()
+    try:
+        target_id = int(parts[0])
+        credits = int(parts[1])
+    except ValueError:
+        await message.answer("❌ تأكد من كتابة أرقام صحيحة.")
+        return
+
+    await get_or_create_user(target_id)
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET credits = credits + $2, is_paid = TRUE
+            WHERE user_id = $1
+            RETURNING credits
+            """,
+            target_id,
+            credits,
+        )
+
+    await message.answer(
+        f"✅ تمت إضافة **{credits} تحسين** للحساب `{target_id}`.\nالرصيد الجديد: **{row['credits']}**",
+        parse_mode="Markdown",
+    )
+    try:
+        await bot.send_message(
+            target_id,
+            f"🎉 تمت إضافة **+{credits} تحسين** إلى حسابك!\nرصيدك الحالي: **{row['credits']} تحسين**.",
+            parse_mode="Markdown",
+        )
+    except Exception:
         pass
 
-def run_health_server():
-    port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
 
-def auto_cleanup_worker():
-    while True:
-        time.sleep(3600)
-        now = time.time()
-        for fname in os.listdir("."):
-            if fname.startswith(("in_", "out_")) and fname.endswith(".mp4"):
-                if now - os.path.getmtime(fname) > 1800:
-                    try:
-                        os.remove(fname)
-                    except Exception:
-                        pass
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        users_count = await conn.fetchval("SELECT COUNT(*) FROM users")
+        paid_count = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_paid = TRUE")
+        total_vids = await conn.fetchval("SELECT COALESCE(SUM(total_processed), 0) FROM users")
+        unused_codes = await conn.fetchval("SELECT COUNT(*) FROM codes WHERE used_by IS NULL")
 
-# ================= عامل الطوابير ومعالجة RIFE AI =================
-def queue_worker():
-    while True:
-        task = task_queue.get()
-        try:
-            execute_ai_task(task)
-        except Exception as e:
-            print(f"AI Queue Error: {e}")
-        finally:
-            task_queue.task_done()
+    await message.answer(
+        f"📈 **إحصائيات البوت:**\n"
+        f"• إجمالي المستخدمين: **{users_count}**\n"
+        f"• المشتركين: **{paid_count}**\n"
+        f"• المقاطع المعالجة: **{total_vids}**\n"
+        f"• الأكواد غير المستخدمة: **{unused_codes}**",
+        parse_mode="Markdown",
+    )
 
-def execute_ai_task(task):
-    chat_id = task["chat_id"]
-    status_msg_id = task["status_msg_id"]
-    orig_msg_id = task["orig_msg_id"]
-    user_id = task["user_id"]
-    file_id = task["file_id"]
-    mode = task["mode"]
 
-    if not os.environ.get("FAL_KEY"):
-        bot.edit_message_text(
-            "⚠️ لم يتم إضافة مفتاح `FAL_KEY` في إعدادات Render بعد.",
-            chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"
+# ====== استقبال ومعالجة الفيديو ======
+@router.message(F.video)
+async def handle_video(message: Message):
+    user = await get_or_create_user(message.from_user.id)
+    video = message.video
+
+    if user["credits"] <= 0:
+        await message.answer(
+            "⚠️ **رصيدك انتهى (0 تحسين).**\nاشترك الآن بـ 5$ واحصل على 50 تحسين!",
+            parse_mode="Markdown",
+            reply_markup=main_menu_kb(),
         )
         return
 
-    labels = {
-        "60": "60 فريم AI حقيقي ⚡",
-        "120": "120 فريم AI خارق 🔥",
-        "slowmo": "حركة بطيئة سينمائية 0.5x 🐌"
-    }
-    label_text = labels.get(mode, "60 فريم AI ⚡")
+    file_size_mb = (video.file_size or 0) / (1024 * 1024)
+    if file_size_mb > MAX_FILE_SIZE_MB:
+        await message.answer(
+            f"⚠️ حجم الفيديو ({file_size_mb:.1f} MB) أكبر من الحد المسموح ({MAX_FILE_SIZE_MB} MB)."
+        )
+        return
 
-    ts = int(time.time())
-    input_path = f"in_{user_id}_{ts}.mp4"
-    output_path = f"out_{mode}_{user_id}_{ts}.mp4"
+    max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
+    duration = video.duration or 0
+    if duration > max_sec:
+        extra_note = (
+            "\n💎 اشترك الآن لرفع الحد إلى 15 ثانية!" if not user["is_paid"] else ""
+        )
+        await message.answer(
+            f"⚠️ مدة المقطع ({duration} ثانية) أطول من الحد المسموح لباقتك ({max_sec} ثانية).{extra_note}",
+            reply_markup=main_menu_kb() if not user["is_paid"] else None,
+        )
+        return
+
+    token = secrets.token_hex(4)
+    pending_videos[token] = {
+        "user_id": message.from_user.id,
+        "file_id": video.file_id,
+        "duration": duration,
+    }
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🚀 60 FPS ({COST_60_FPS} تحسين)",
+                    callback_data=f"fps:60:{token}",
+                ),
+                InlineKeyboardButton(
+                    text=f"⚡ 120 FPS ({COST_120_FPS} تحسين)",
+                    callback_data=f"fps:120:{token}",
+                ),
+            ]
+        ]
+    )
+    await message.reply(
+        f"🎬 اختر سرعة الفريمات المطلوبة (رصيدك الحالي: **{user['credits']}**):",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("fps:"))
+async def handle_fps_choice(callback: CallbackQuery):
+    _, fps_str, token = callback.data.split(":")
+    target_fps = int(fps_str)
+    cost = COST_60_FPS if target_fps == 60 else COST_120_FPS
+    user_id = callback.from_user.id
+
+    job = pending_videos.pop(token, None)
+    if not job or job["user_id"] != user_id:
+        await callback.answer("انتهت صلاحية هذا الطلب، أرسل الفيديو من جديد.", show_alert=True)
+        return
+
+    if user_id in active_jobs:
+        await callback.answer("عندك مقطع قيد المعالجة حالياً، انتظر يخلص.", show_alert=True)
+        return
+
+    ok = await deduct_credits(user_id, cost)
+    if not ok:
+        await callback.answer(f"رصيدك غير كافٍ (تحتاج {cost} تحسين).", show_alert=True)
+        return
+
+    active_jobs.add(user_id)
+    await callback.answer()
+    status_msg = await callback.message.edit_text(
+        f"⏳ **جاري رفع الفريمات إلى {target_fps} FPS بالذكاء الاصطناعي...**\n"
+        "يرجى الانتظار قليلاً (يستغرق عادةً 20–60 ثانية).",
+        parse_mode="Markdown",
+    )
 
     try:
-        bot.edit_message_text(
-            f"📥 جاري تجهيز المقطع وإرساله لمعالج الذكاء الاصطناعي...\n`▓▓▓░░░░░░░ 30%`",
-            chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"
+        # 1) تحميل الفيديو من تليجرام إلى الذاكرة ورفعه لسيرفرات fal.ai
+        buf = io.BytesIO()
+        await bot.download(job["file_id"], destination=buf)
+        video_bytes = buf.getvalue()
+
+        uploaded_url = await fal_client.upload_async(
+            video_bytes, content_type="video/mp4"
         )
 
-        file_info = bot.get_file(file_id)
-        downloaded = bot.download_file(file_info.file_path)
-        with open(input_path, "wb") as f:
-            f.write(downloaded)
-
-        # رفع الملف لسحابة Fal.ai للحصول على رابط مباشر سريع
-        video_url = fal_client.upload_file(input_path)
-
-        bot.edit_message_text(
-            f"🧠 جاري توليد إطارات **{label_text}** عبر كرت الشاشة...\n`▓▓▓▓▓▓░░░░ 65%`",
-            chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"
+        # 2) المعالجة عبر Topaz AI
+        result = await fal_client.subscribe_async(
+            FAL_MODEL,
+            arguments={
+                "video_url": uploaded_url,
+                "upscale_factor": 1,
+                "target_fps": target_fps,
+                "H264_output": True,
+            },
         )
 
-        # ضبط معاملات RIFE حسب الاختيار (مضاعفة الفريمات 2x أو 4x)
-        if mode == "60":
-            args = {
-                "video_url": video_url,
-                "num_frames": 2,
-                "use_scene_detection": True,
-                "use_calculated_fps": True
-            }
-        elif mode == "120":
-            args = {
-                "video_url": video_url,
-                "num_frames": 4,
-                "use_scene_detection": True,
-                "use_calculated_fps": True
-            }
-        elif mode == "slowmo":
-            args = {
-                "video_url": video_url,
-                "num_frames": 4,
-                "fps": 60,
-                "use_scene_detection": True,
-                "use_calculated_fps": False
-            }
+        video_obj = result.get("video") if isinstance(result, dict) else None
+        output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
+        if not output_url:
+            raise RuntimeError(f"Unexpected fal.ai response: {result}")
 
-        result = fal_client.subscribe(
-            "fal-ai/rife/video",
-            arguments=args,
-            with_logs=False
+        await increment_processed(user_id)
+        updated_user = await get_or_create_user(user_id)
+        caption = (
+            f"✅ **تم رفع الفريمات إلى {target_fps} FPS بنجاح!**\n"
+            f"• رصيدك المتبقي: **{updated_user['credits']} تحسين**"
         )
 
-        out_video_url = result["video"]["url"]
-
-        bot.edit_message_text(
-            f"📤 اكتملت المعالجة! جاري إرسال المقطع...\n`▓▓▓▓▓▓▓▓▓▓ 100%`",
-            chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"
-        )
-
-        urllib.request.urlretrieve(out_video_url, output_path)
-
-        with open(output_path, "rb") as video_file:
-            bot.send_video(
-                chat_id,
-                video_file,
-                caption=f"✅ تم التوليد بتقنية **RIFE AI — {label_text}**!\nبواسطة **سيرف | SERV** 🌴",
-                parse_mode="Markdown",
-                reply_to_message_id=orig_msg_id,
-                supports_streaming=True
-            )
-        bot.delete_message(chat_id, status_msg_id)
-
-    except Exception as e:
-        print(f"RIFE AI Error: {e}")
+        # 3) إرسال مباشر من سيرفرات fal إلى تليجرام لسرعة أعلى
         try:
-            bot.edit_message_text(
-                f"❌ تعذرت المعالجة عبر الذكاء الاصطناعي.\nتأكد من رصيد `FAL_KEY` أو جرب مقطعاً أقصر.",
-                chat_id=chat_id, message_id=status_msg_id, parse_mode="Markdown"
+            await bot.send_video(
+                chat_id=callback.message.chat.id,
+                video=output_url,
+                caption=caption,
+                parse_mode="Markdown",
             )
         except Exception:
-            pass
+            await bot.send_video(
+                chat_id=callback.message.chat.id,
+                video=URLInputFile(output_url, filename=f"serv_{target_fps}fps.mp4"),
+                caption=caption,
+                parse_mode="Markdown",
+            )
+
+        await status_msg.delete()
+
+    except Exception as e:
+        logger.exception("Processing failed for user %s: %s", user_id, e)
+        await refund_credits(user_id, cost)
+        await status_msg.edit_text(
+            "❌ حدث خطأ أثناء معالجة المقطع، **تم إرجاع رصيدك تلقائياً**.\n"
+            "جرب إرسال المقطع مرة ثانية أو تأكد إنه بصيغة MP4 عادية.",
+            parse_mode="Markdown",
+        )
     finally:
-        for p in [input_path, output_path]:
-            if os.path.exists(p):
-                os.remove(p)
+        active_jobs.discard(user_id)
 
-# ================= أوامر البوت واستقبال الفيديو =================
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    bot.reply_to(
-        message,
-        "أهلاً بك في بوت **سيرف | SERV** لرفع الفريمات بالذكاء الاصطناعي 🌴\n\n"
-        f"أرسل أي مقطع فيديو (بحد أقصى {MAX_DURATION} ثانية) واختر:\n"
-        "• **60 فريم AI ⚡** (توليد إطارات حقيقية بدون غباش)\n"
-        "• **120 فريم AI 🔥** (نعومة قصوى 4x)\n"
-        "• **حركة بطيئة 0.5x 🐌** (تبطيء سينمائي ناعم)",
-        parse_mode="Markdown"
-    )
 
-@bot.message_handler(content_types=["video"])
-def handle_video(message):
-    if message.video.duration > MAX_DURATION:
-        bot.reply_to(message, f"⚠️ مدة الفيديو ({message.video.duration}ث) تتجاوز الحد المسموح ({MAX_DURATION}ث).")
-        return
+# ====== سيرفر Health Check مطلوب لـ Render Web Service ======
+async def start_health_server():
+    app = web.Application()
+    app.router.add_get("/", lambda request: web.Response(text="SERV FPS Bot is running"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Health server listening on port %s", port)
 
-    markup = InlineKeyboardMarkup()
-    markup.row(
-        InlineKeyboardButton("60 فريم AI ⚡", callback_data="fps_60"),
-        InlineKeyboardButton("120 فريم AI 🔥", callback_data="fps_120")
-    )
-    markup.row(InlineKeyboardButton("حركة بطيئة سينمائية 0.5x 🐌", callback_data="fps_slowmo"))
-    bot.reply_to(message, "اختر معدل الفريمات المطلوب بالذكاء الاصطناعي:", reply_markup=markup)
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("fps_"))
-def callback_fps(call):
-    mode = call.data.split("_")[1]
-    video_msg = call.message.reply_to_message
-    if not video_msg or not video_msg.video:
-        bot.answer_callback_query(call.id, "انتهت صلاحية الرسالة، أرسل الفيديو مجدداً.")
-        return
+async def main():
+    await init_db()
+    await start_health_server()
+    await bot.delete_webhook(drop_pending_updates=True)
+    logger.info("Starting polling...")
+    await dp.start_polling(bot)
 
-    bot.delete_message(call.message.chat.id, call.message.message_id)
-    q_pos = task_queue.qsize() + 1
-    status_msg = bot.reply_to(
-        video_msg,
-        f"⏳ في الطابور (الترتيب: **{q_pos}**)...\n`▓░░░░░░░░░ 10%`",
-        parse_mode="Markdown"
-    )
-
-    task_queue.put({
-        "chat_id": video_msg.chat.id,
-        "status_msg_id": status_msg.message_id,
-        "orig_msg_id": video_msg.message_id,
-        "user_id": video_msg.from_user.id,
-        "file_id": video_msg.video.file_id,
-        "mode": mode
-    })
 
 if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
-    threading.Thread(target=queue_worker, daemon=True).start()
-    threading.Thread(target=auto_cleanup_worker, daemon=True).start()
-    time.sleep(12)
-    bot.remove_webhook()
-    print("بوت سيرف RIFE AI يعمل الآن...")
-    bot.infinity_polling(skip_pending=True)
+    asyncio.run(main())
