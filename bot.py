@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import time
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
@@ -13,6 +14,7 @@ import asyncpg
 import fal_client
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -20,6 +22,8 @@ from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -58,7 +62,7 @@ COST_UPSCALE_ONLY = 1
 COST_60_UPSCALE = 2
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
-MAX_CONCURRENT_JOBS = 2  # طابور المعالجة لحماية الرام
+MAX_CONCURRENT_JOBS = 2
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -76,9 +80,9 @@ pending_videos: dict[str, dict] = {}
 active_jobs: set[int] = set()
 job_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
-# حماية من السبام والتخمين والأخطاء المتكررة
 user_last_msg: dict[int, float] = {}
 failed_code_attempts: dict[int, list[float]] = {}
+recent_errors: deque[str] = deque(maxlen=15)
 consecutive_fal_errors: int = 0
 maintenance_mode: bool = False
 
@@ -88,9 +92,14 @@ class BotStates(StatesGroup):
     waiting_broadcast = State()
 
 
-# ====== أدوات مساعدة ======
+# ====== أدوات مساعدة وسجل الأخطاء ======
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def record_error(err_text: str):
+    stamp = datetime.now(timezone.utc).strftime("%m-%d %H:%M")
+    recent_errors.append(f"[{stamp}] {err_text[:250]}")
 
 
 async def notify_admin(text: str):
@@ -98,8 +107,8 @@ async def notify_admin(text: str):
         return
     try:
         await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("Failed to notify admin: %s", e)
 
 
 def check_rate_limit(user_id: int, seconds: float = 2.0) -> bool:
@@ -152,6 +161,8 @@ async def init_db():
             ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_points INT NOT NULL DEFAULT 0;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_checkin DATE;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
             CREATE TABLE IF NOT EXISTS codes (
                 code TEXT PRIMARY KEY,
@@ -188,13 +199,21 @@ async def init_db():
         )
         m = await conn.fetchval("SELECT value FROM settings WHERE key = 'maintenance'")
         maintenance_mode = m == "1"
-    logger.info("Database V2 initialized successfully.")
+    logger.info("Database V3 initialized successfully.")
 
 
-async def get_or_create_user(user_id: int, referrer_id: Optional[int] = None) -> tuple[asyncpg.Record, bool]:
+async def get_or_create_user(
+    user_id: int,
+    referrer_id: Optional[int] = None,
+    username: Optional[str] = None,
+) -> tuple[asyncpg.Record, bool]:
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
         if row:
+            await conn.execute(
+                "UPDATE users SET last_seen = NOW(), bot_blocked = FALSE WHERE user_id = $1",
+                user_id,
+            )
             return row, False
 
         valid_ref = referrer_id if (referrer_id and referrer_id != user_id) else None
@@ -267,13 +286,62 @@ async def increment_processed(user_id: int):
         )
 
 
-# ====== القوائم والأزرار ======
+# ====== إشعارات دخول وحظر البوت ======
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated):
+    if event.chat.type != "private":
+        return
+    uid = event.from_user.id
+    uname = f"@{event.from_user.username}" if event.from_user.username else "بدون يوزر"
+    new_status = event.new_chat_member.status
+
+    async with db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM users WHERE user_id = $1", uid)
+        if not exists:
+            return
+
+        if new_status in ("kicked", "left"):
+            await conn.execute("UPDATE users SET bot_blocked = TRUE WHERE user_id = $1", uid)
+            await notify_admin(
+                f"🚫 <b>مستخدم حظر/غادر البوت:</b>\n"
+                f"• الاسم/اليوزر: {uname}\n"
+                f"• الآيدي: <code>{uid}</code>"
+            )
+        elif new_status == "member":
+            await conn.execute("UPDATE users SET bot_blocked = FALSE WHERE user_id = $1", uid)
+            await notify_admin(
+                f"🔓 <b>مستخدم أعاد تفعيل البوت:</b>\n"
+                f"• الاسم/اليوزر: {uname}\n"
+                f"• الآيدي: <code>{uid}</code>"
+            )
+
+
+@router.error()
+async def on_error(event: ErrorEvent):
+    err_msg = str(event.exception)
+    record_error(err_msg)
+    if isinstance(event.exception, TelegramForbiddenError):
+        uid = None
+        if event.update.message and event.update.message.from_user:
+            uid = event.update.message.from_user.id
+        elif event.update.callback_query and event.update.callback_query.from_user:
+            uid = event.update.callback_query.from_user.id
+        if uid and db_pool:
+            async with db_pool.acquire() as conn:
+                await conn.execute("UPDATE users SET bot_blocked = TRUE WHERE user_id = $1", uid)
+            await notify_admin(f"🚫 <b>تم رصد حظر البوت</b> من المستخدم <code>{uid}</code>.")
+        return True
+    logger.exception("Unhandled error: %s", event.exception)
+    return True
+
+
+# ====== القوائم والأزرار المرتبة ======
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text="💎 الباقات والاشتراك (تحويل بنكي)", callback_data="menu_sub")],
+        [InlineKeyboardButton(text="💎 باقات المتجر والاشتراك", callback_data="menu_sub")],
         [
             InlineKeyboardButton(text="🔑 تفعيل كود", callback_data="menu_redeem"),
-            InlineKeyboardButton(text="📊 رصيدي", callback_data="menu_balance"),
+            InlineKeyboardButton(text="📊 رصيدي وحسابي", callback_data="menu_balance"),
         ],
         [
             InlineKeyboardButton(text="🎁 دعوة أصدقاء", callback_data="menu_ref"),
@@ -281,11 +349,11 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🗂️ سجل مقاطعي", callback_data="menu_history"),
-            InlineKeyboardButton(text="ℹ️ طريقة الحفظ", callback_data="menu_help"),
+            InlineKeyboardButton(text="📱 شرح الحفظ (آيفون/أندرويد)", callback_data="menu_help"),
         ],
     ]
     if is_admin(user_id):
-        rows.append([InlineKeyboardButton(text="🛠️ لوحة الأدمن", callback_data="admin_panel")])
+        rows.append([InlineKeyboardButton(text="🛠️ لوحة تحكم الأدمن", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -294,6 +362,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
+    uname = f"@{message.from_user.username}" if message.from_user.username else "بدون يوزر"
 
     referrer_id = None
     if command.args and command.args.startswith("ref_"):
@@ -301,13 +370,20 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         if raw_ref.isdigit():
             referrer_id = int(raw_ref)
 
-    user, is_new = await get_or_create_user(user_id, referrer_id)
+    user, is_new = await get_or_create_user(user_id, referrer_id, message.from_user.username)
     if user["is_banned"]:
         await message.answer("⛔ حسابك محظور من استخدام البوت.")
         return
 
     if is_new:
-        await notify_admin(f"👤 <b>مستخدم جديد:</b> <code>{user_id}</code>")
+        ref_txt = f"\n• عبر إحالة: <code>{referrer_id}</code>" if referrer_id else ""
+        await notify_admin(
+            f"🆕 <b>دخول مستخدم جديد للبوت:</b>\n"
+            f"• اليوزر: {uname}\n"
+            f"• الآيدي: <code>{user_id}</code>{ref_txt}"
+        )
+    else:
+        await notify_admin(f"👋 <b>دخول مستخدم:</b> {uname} | <code>{user_id}</code>")
 
     if not await check_force_join(user_id):
         await message.answer(
@@ -318,20 +394,22 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
         return
 
     trial_note = (
-        "🎁 <b>لديك تجربة مجانية واحدة لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية)!</b>\n\n"
+        "🎁 <b>تجربة مجانية متاحة:</b> 1 تحسين لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية).\n\n"
         if not user["is_paid"] and user["credits"] > 0
         else ""
     )
 
     text = (
-        "🎬 <b>أهلاً بك في بوت رفع الفريمات والجودة بالذكاء الاصطناعي (Topaz AI)</b>\n\n"
+        "✨ <b>متجر SERV — بوت رفع الفريمات والجودة (Topaz AI)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"{trial_note}"
-        "أرسل أي فيديو (أو كملف <b>Document</b> بدون ضغط) وسأعالجه لك فوراً:\n"
-        "• رفع الفريمات إلى <b>60 FPS</b>\n"
-        "• رفع الجودة <b>2x</b> أو <b>60 FPS + جودة 2x</b>\n\n"
-        f"• رصيدك الحالي: <b>{user['credits']} تحسين</b>\n"
-        f"• أقصى مدة للمقطع: <b>{MAX_DURATION} ثانية</b>\n"
-        f"• رقم حسابك (ID): <code>{user_id}</code>"
+        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
+        "• <b>60 FPS</b> لحركة ناعمة\n"
+        "• <b>جودة 2x</b> لتصفية التفاصيل\n"
+        "• <b>60 FPS + جودة 2x</b> لأعلى نتيجة\n\n"
+        f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
+        f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
+        f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb(user_id))
 
@@ -348,14 +426,16 @@ async def cb_check_sub(callback: CallbackQuery):
 async def cb_balance(callback: CallbackQuery):
     user, _ = await get_or_create_user(callback.from_user.id)
     plan = "مشترك ⭐" if user["is_paid"] else "تجربة مجانية"
+    low_alert = "\n⚠️ <b>تنبيه:</b> تبقى لك تحسين واحد فقط، جهّز باقتك من زر الباقات." if user["credits"] == 1 else ""
     await callback.message.answer(
-        f"📊 <b>معلومات حسابك:</b>\n"
-        f"• الباقة: <b>{plan}</b>\n"
+        f"📊 <b>بطاقة حسابك في SERV</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"• الحالة: <b>{plan}</b>\n"
         f"• الرصيد المتبقي: <b>{user['credits']} تحسين</b>\n"
         f"• المقاطع المعالجة: <b>{user['total_processed']}</b>\n"
-        f"• الدعوات: <b>{user['referrals_count']}</b> | النقاط اليومية: <b>{user['daily_points']}/{DAILY_POINTS_GOAL}</b>\n"
-        f"• الآيدي: <code>{callback.from_user.id}</code>\n\n"
-        f"💡 لإهداء رصيد لصديق: <code>/gift آيدي_صديقك العدد</code>",
+        f"• الدعوات: <b>{user['referrals_count']}</b> | الحضور اليومي: <b>{user['daily_points']}/{DAILY_POINTS_GOAL}</b>\n"
+        f"• الآيدي: <code>{callback.from_user.id}</code>{low_alert}\n\n"
+        f"🎁 لإهداء رصيد لصديق: <code>/gift آيدي_صديقك العدد</code>",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -364,21 +444,25 @@ async def cb_balance(callback: CallbackQuery):
 @router.callback_query(F.data == "menu_sub")
 async def cb_subscribe(callback: CallbackQuery):
     support_handle = SUPPORT_USER.lstrip("@")
+    uid = callback.from_user.id
     text = (
-        "💎 <b>باقات الاشتراك (الدفع تحويل بنكي فقط)</b>\n\n"
-        "• <b>3$</b>  ⬅️  <b>3 تحسينات</b>\n"
-        "• <b>5$</b>  ⬅️  <b>6 تحسينات</b>\n"
-        "• <b>10$</b> ⬅️  <b>13 تحسين</b>\n"
-        "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (الأفضل قيمة)\n\n"
-        "⚡ <b>تكلفة التحسين حسب المدة:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>جودة 2x</b> (1) | <b>60 FPS + 2x</b> (2)\n"
-        "• من 16 إلى 30 ثانية: ضعف التكلفة\n\n"
+        "💎 <b>باقات متجر SERV (تحويل بنكي فقط)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "• <b>3$</b>  ⬅️  <b>3 تحسينات</b> (~1.00$ / تحسين)\n"
+        "• <b>5$</b>  ⬅️  <b>6 تحسينات</b> (~0.83$ / تحسين)\n"
+        "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
+        "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
+        "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>2x</b> (1) | <b>60 FPS + 2x</b> (2)\n"
+        "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
-        f"📩 بعد التحويل، أرسل الإيصال ورقم حسابك (<code>{callback.from_user.id}</code>) إلى: @{support_handle}"
+        "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
+        f"<code>اشتراك باقة تحسينات | الآيدي: {uid}</code>\n\n"
+        f"📩 أرسل الإيصال مع الرسالة أعلاه إلى: @{support_handle}"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📩 إرسال إيصال التحويل للاشتراك", url=f"https://t.me/{support_handle}")]
+            [InlineKeyboardButton(text="📩 إرسال إيصال التحويل للدعم", url=f"https://t.me/{support_handle}")]
         ]
     )
     await callback.message.answer(text, parse_mode="HTML", reply_markup=kb)
@@ -390,10 +474,11 @@ async def cb_referral(callback: CallbackQuery):
     user, _ = await get_or_create_user(callback.from_user.id)
     link = f"https://t.me/{bot_username}?start=ref_{callback.from_user.id}"
     await callback.message.answer(
-        f"🎁 <b>برنامج دعوة الأصدقاء</b>\n\n"
-        f"كل <b>{REFERRALS_NEEDED} أصدقاء</b> يدخلون عبر رابطك تحصل تلقائياً على <b>+1 تحسين مجاني</b>!\n\n"
-        f"• عدد دعواتك الحالية: <b>{user['referrals_count']}</b>\n"
-        f"• رابطك الخاص:\n<code>{link}</code>",
+        f"🎁 <b>برنامج دعوة الأصدقاء</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"كل <b>{REFERRALS_NEEDED} أصدقاء</b> يدخلون عبر رابطك تحصل تلقائياً على <b>+1 تحسين مجاني</b>.\n\n"
+        f"• دعواتك الحالية: <b>{user['referrals_count']}</b>\n"
+        f"• رابط الدعوة الخاص بك:\n<code>{link}</code>",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -455,7 +540,7 @@ async def cb_history(callback: CallbackQuery):
     for i, r in enumerate(rows, 1):
         dt = r["created_at"].strftime("%m-%d %H:%M")
         lines.append(f"{i}. <b>{r['mode']}</b> ({dt}) — <a href=\"{r['output_url']}\">رابط التحميل</a>")
-    lines.append("\n⚠️ <i>ملاحظة: روابط السيرفر مؤقتة، يُفضّل حفظ مقاطعك فور استلامها.</i>")
+    lines.append("\n⚠️ <i>روابط السيرفر مؤقتة، يُفضّل حفظ مقاطعك فور استلامها.</i>")
     await callback.message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
     await callback.answer()
 
@@ -463,11 +548,15 @@ async def cb_history(callback: CallbackQuery):
 @router.callback_query(F.data == "menu_help")
 async def cb_help(callback: CallbackQuery):
     await callback.message.answer(
-        "📲 <b>طريقة حفظ الفيديو عالي الجودة من الرابط:</b>\n\n"
-        "1️⃣ اضغط على زر <b>تحميل الفيديو</b>.\n"
-        "2️⃣ بعد ما يفتح الرابط، اضغط زر <b>المشاركة (Share)</b> ← اختر <b>حفظ في الملفات (Save to Files)</b>.\n"
-        "3️⃣ افتح تطبيق <b>الملفات</b> ← اضغط الفيديو ← اختر <b>حفظ الفيديو</b> ليظهر في الاستوديو.\n\n"
-        "💡 <b>نصيحة للمصممين:</b> أرسل الفيديو للبوت كـ <b>ملف (File / Document)</b> عشان تليجرام ما يضغط جودته قبل المعالجة!",
+        "📱 <b>شرح حفظ المقاطع الكبيرة (آيفون / أندرويد)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🍎 <b>الآيفون:</b>\n"
+        "1. اضغط <b>تحميل الفيديو</b> ثم زر <b>المشاركة (Share)</b> ← <b>حفظ في الملفات</b>.\n"
+        "2. افتح تطبيق <b>الملفات</b> ← اضغط المقطع ← <b>حفظ الفيديو</b> للاستوديو.\n\n"
+        "🤖 <b>الأندرويد:</b>\n"
+        "1. اضغط <b>تحميل الفيديو</b> لينزل في مجلد <b>Downloads</b>.\n"
+        "2. افتحه من معرض الصور أو تطبيق الملفات.\n\n"
+        "💡 أرسل الفيديو كـ <b>ملف (Document)</b> للحفاظ على جودته الأصلية قبل المعالجة.",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -548,7 +637,8 @@ async def process_redeem(message: Message, raw_code: str):
                 await message.answer("❌ الكود غير صحيح، تأكد منه وحاول مرة ثانية.")
                 return
 
-            if row["expires_at"] and row["expires_at"] < datetime.now(timezone.utc):
+            now_utc = datetime.now(timezone.utc)
+            if row["expires_at"] and row["expires_at"] < now_utc:
                 await message.answer("⚠️ انتهت صلاحية هذا الكود.")
                 return
 
@@ -588,10 +678,15 @@ async def process_redeem(message: Message, raw_code: str):
             )
 
     failed_code_attempts.pop(user_id, None)
+    exp_note = ""
+    if row["expires_at"]:
+        rem_hours = max(1, int((row["expires_at"] - now_utc).total_seconds() // 3600))
+        exp_note = f"\n⏳ صلاحية الكوبون متبقية: <b>~{rem_hours} ساعة</b>"
+
     await message.answer(
         f"✅ <b>تم تفعيل الكود بنجاح!</b>\n"
         f"• تمت إضافة: <b>+{credits} تحسين</b>\n"
-        f"• رصيدك الحالي: <b>{new_row['credits']} تحسين</b>\n\n"
+        f"• رصيدك الحالي: <b>{new_row['credits']} تحسين</b>{exp_note}\n\n"
         "أرسل أول مقطع لك الآن 🚀",
         parse_mode="HTML",
     )
@@ -622,7 +717,11 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📈 الإحصائيات", callback_data="adm_stats"),
+                InlineKeyboardButton(text="🗓️ تقرير أسبوعي", callback_data="adm_weekly"),
+            ],
+            [
                 InlineKeyboardButton(text="💾 نسخة احتياطية الآن", callback_data="adm_backup"),
+                InlineKeyboardButton(text="🪵 سجل الأخطاء", callback_data="adm_errors"),
             ],
             [
                 InlineKeyboardButton(text="📢 إذاعة للجميع", callback_data="adm_broadcast"),
@@ -645,6 +744,55 @@ async def cb_admin_panel(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     await callback.message.answer("🛠️ <b>لوحة تحكم الأدمن:</b>", parse_mode="HTML", reply_markup=admin_panel_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm_weekly")
+async def cb_admin_weekly(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        new_users_7d = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE created_at >= NOW() - INTERVAL '7 days'"
+        )
+        new_paid_7d = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE is_paid = TRUE AND created_at >= NOW() - INTERVAL '7 days'"
+        )
+        vids_7d = await conn.fetchval(
+            "SELECT COUNT(*) FROM history WHERE created_at >= NOW() - INTERVAL '7 days'"
+        )
+        likes_7d = await conn.fetchval(
+            "SELECT COUNT(*) FROM history WHERE rating = 1 AND created_at >= NOW() - INTERVAL '7 days'"
+        )
+        dislikes_7d = await conn.fetchval(
+            "SELECT COUNT(*) FROM history WHERE rating = -1 AND created_at >= NOW() - INTERVAL '7 days'"
+        )
+        blocked_cnt = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE bot_blocked = TRUE"
+        )
+
+    await callback.message.answer(
+        f"🗓️ <b>تقرير آخر 7 أيام:</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• مستخدمون جدد: <b>{new_users_7d}</b>\n"
+        f"• حسابات مفعّلة (مدفوعة): <b>{new_paid_7d}</b>\n"
+        f"• مقاطع معالجة: <b>{vids_7d}</b>\n"
+        f"• التقييمات: 👍 <b>{likes_7d}</b> | 👎 <b>{dislikes_7d}</b>\n"
+        f"• حظروا البوت حالياً: <b>{blocked_cnt}</b>",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm_errors")
+async def cb_admin_errors(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    if not recent_errors:
+        await callback.message.answer("✅ لا توجد أخطاء مسجلة مؤخراً.")
+    else:
+        body = "\n".join(list(recent_errors)[-8:])
+        await callback.message.answer(f"🪵 <b>آخر الأخطاء المسجلة:</b>\n<code>{body[:3500]}</code>", parse_mode="HTML")
     await callback.answer()
 
 
@@ -704,7 +852,10 @@ async def handle_broadcast_msg(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id) or not message.text:
         return
     async with db_pool.acquire() as conn:
-        user_ids = [r["user_id"] for r in await conn.fetch("SELECT user_id FROM users WHERE is_banned = FALSE")]
+        user_ids = [
+            r["user_id"]
+            for r in await conn.fetch("SELECT user_id FROM users WHERE is_banned = FALSE AND bot_blocked = FALSE")
+        ]
 
     sent, failed = 0, 0
     for uid in user_ids:
@@ -719,7 +870,9 @@ async def handle_broadcast_msg(message: Message, state: FSMContext):
 
 async def send_db_backup(chat_id: int):
     async with db_pool.acquire() as conn:
-        users = await conn.fetch("SELECT user_id, credits, is_paid, total_processed, referrals_count, created_at FROM users ORDER BY created_at DESC")
+        users = await conn.fetch(
+            "SELECT user_id, credits, is_paid, total_processed, referrals_count, bot_blocked, created_at FROM users ORDER BY created_at DESC"
+        )
         codes = await conn.fetch("SELECT code, credits, current_uses, max_uses, expires_at FROM codes ORDER BY created_at DESC")
 
     buf = io.StringIO()
@@ -864,13 +1017,17 @@ async def cmd_add(message: Message, command: CommandObject):
     await get_or_create_user(target_id)
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            "UPDATE users SET credits = credits + $2, is_paid = TRUE WHERE user_id = $1 RETURNING credits",
+            "UPDATE users SET credits = credits + $2, is_paid = TRUE, bot_blocked = FALSE WHERE user_id = $1 RETURNING credits",
             target_id,
             credits,
         )
     await message.answer(f"✅ تمت إضافة <b>{credits}</b> لـ <code>{target_id}</code> (الرصيد: <b>{row['credits']}</b>)", parse_mode="HTML")
     try:
         await bot.send_message(target_id, f"🎉 تمت إضافة <b>+{credits} تحسين</b> لحسابك! رصيدك الآن: <b>{row['credits']}</b>", parse_mode="HTML")
+    except TelegramForbiddenError:
+        async with db_pool.acquire() as conn:
+            await conn.execute("UPDATE users SET bot_blocked = TRUE WHERE user_id = $1", target_id)
+        await message.answer("⚠️ تمت إضافة الرصيد لكن المستخدم حاظر البوت حالياً.")
     except Exception:
         pass
 
@@ -889,7 +1046,7 @@ async def cmd_user_info(message: Message, command: CommandObject):
         f"👤 <b>بيانات المستخدم <code>{uid}</code>:</b>\n"
         f"• الرصيد: <b>{u['credits']}</b> | مشترك: <b>{u['is_paid']}</b>\n"
         f"• المقاطع: <b>{u['total_processed']}</b> | الدعوات: <b>{u['referrals_count']}</b>\n"
-        f"• محظور: <b>{u['is_banned']}</b>",
+        f"• محظور من الإدارة: <b>{u['is_banned']}</b> | حاظر البوت: <b>{u['bot_blocked']}</b>",
         parse_mode="HTML",
     )
 
@@ -1098,6 +1255,7 @@ async def handle_process_choice(callback: CallbackQuery):
 
         except Exception as e:
             logger.exception("Processing failed for user %s: %s", user_id, e)
+            record_error(f"User {user_id}: {e}")
             await refund_credits(user_id, cost)
             consecutive_fal_errors += 1
             await notify_admin(f"⚠️ <b>خطأ معالجة</b> للمستخدم <code>{user_id}</code>:\n<code>{str(e)[:400]}</code>")
@@ -1116,6 +1274,9 @@ async def handle_process_choice(callback: CallbackQuery):
     try:
         await increment_processed(user_id)
         updated_user, _ = await get_or_create_user(user_id)
+        rem_credits = updated_user["credits"]
+        low_note = "\n⚠️ <b>تنبيه:</b> تبقى لك تحسين واحد فقط!" if rem_credits == 1 else ""
+
         async with db_pool.acquire() as conn:
             hist_id = await conn.fetchval(
                 "INSERT INTO history (user_id, mode, output_url) VALUES ($1, $2, $3) RETURNING id",
@@ -1135,7 +1296,7 @@ async def handle_process_choice(callback: CallbackQuery):
 
         caption = (
             f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n"
-            f"• رصيدك المتبقي: <b>{updated_user['credits']} تحسين</b>"
+            f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
         )
 
         sent = False
@@ -1181,7 +1342,7 @@ async def handle_process_choice(callback: CallbackQuery):
                     "2️⃣ اضغط <b>المشاركة (Share)</b> ← <b>حفظ في الملفات (Save to Files)</b>.\n"
                     "3️⃣ افتح <b>الملفات</b> ← اضغط الفيديو ← <b>حفظ الفيديو</b> للاستوديو.\n\n"
                     "⚠️ <i>احفظ المقطع الآن لأن الرابط مؤقت.</i>\n"
-                    f"• رصيدك المتبقي: <b>{updated_user['credits']} تحسين</b>"
+                    f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
                 ),
                 parse_mode="HTML",
                 reply_markup=dl_kb,
@@ -1199,7 +1360,7 @@ async def handle_process_choice(callback: CallbackQuery):
 # ====== النسخ الاحتياطي اليومي التلقائي ======
 async def daily_backup_loop():
     while True:
-        await asyncio.sleep(86400)  # كل 24 ساعة
+        await asyncio.sleep(86400)
         if ADMIN_ID:
             try:
                 await send_db_backup(ADMIN_ID)
@@ -1210,7 +1371,7 @@ async def daily_backup_loop():
 # ====== سيرفر Health Check لـ Render ======
 async def start_health_server():
     app = web.Application()
-    app.router.add_get("/", lambda request: web.Response(text="SERV FPS Bot V2 is running"))
+    app.router.add_get("/", lambda request: web.Response(text="SERV FPS Bot V3 is running"))
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
@@ -1235,7 +1396,10 @@ async def main():
     asyncio.create_task(daily_backup_loop())
     await bot.delete_webhook(drop_pending_updates=True)
     logger.info("Starting polling as @%s...", bot_username)
-    await dp.start_polling(bot)
+    await dp.start_polling(
+        bot,
+        allowed_updates=dp.resolve_used_update_types(),
+    )
 
 
 if __name__ == "__main__":
