@@ -32,7 +32,7 @@ BOT_TOKEN = (
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
-SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_plus1")
+SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_store")
 
 # ====== إعدادات الباقة وحماية الربح ======
 FREE_TRIAL_CREDITS = 1      # 1 تحسين مجاني للمستخدم الجديد
@@ -40,7 +40,7 @@ FREE_MAX_DURATION = 7       # أقصى مدة للمجاني (7 ثواني)
 PAID_MAX_DURATION = 15      # أقصى مدة للمشترك (15 ثانية)
 MAX_FILE_SIZE_MB = 20       # حد تليجرام للبوتات
 COST_60_FPS = 1             # تكلفة 60 فريم
-COST_120_FPS = 2            # تكلفة 120 فريم
+COST_60_UPSCALE = 2         # تكلفة 60 فريم + رفع الجودة 2x
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -160,8 +160,8 @@ async def cmd_start(message: Message, state: FSMContext):
     max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
 
     text = (
-        "🎬 **أهلاً بك في بوت رفع الفريمات بالذكاء الاصطناعي (Topaz AI)**\n\n"
-        "أرسل أي مقطع فيديو مباشرة وسأرفع لك الفريمات إلى **60 FPS** أو **120 FPS** بنعومة حقيقية.\n\n"
+        "🎬 **أهلاً بك في بوت رفع الفريمات والجودة بالذكاء الاصطناعي (Topaz AI)**\n\n"
+        "أرسل أي مقطع فيديو مباشرة وسأرفع لك الفريمات إلى **60 FPS** مع خيار **رفع الجودة 2x** بنعومة حقيقية.\n\n"
         f"• رصيدك الحالي: **{user['credits']} تحسين**\n"
         f"• أقصى مدة للمقطع: **{max_sec} ثانية**\n"
         f"• رقم حسابك (ID): `{message.from_user.id}`"
@@ -192,7 +192,7 @@ async def cb_subscribe(callback: CallbackQuery):
     text = (
         "💎 <b>باقة الاشتراك — 5$ فقط</b>\n\n"
         "• تحصل على <b>50 تحسين</b> بالذكاء الاصطناعي.\n"
-        "• رفع الفريمات حتى <b>60 FPS</b> (1 تحسين) أو <b>120 FPS</b> (2 تحسين).\n"
+        "• رفع الفريمات إلى <b>60 FPS</b> (1 تحسين) أو <b>60 FPS + جودة 2x</b> (2 تحسين).\n"
         f"• مدة مقطع تصل إلى <b>{PAID_MAX_DURATION} ثانية</b>.\n"
         "• أولوية وسرعة عالية في المعالجة.\n\n"
         f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: @{support_handle}\n"
@@ -408,27 +408,36 @@ async def handle_video(message: Message):
             [
                 InlineKeyboardButton(
                     text=f"🚀 60 FPS ({COST_60_FPS} تحسين)",
-                    callback_data=f"fps:60:{token}",
+                    callback_data=f"proc:fps60:{token}",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
-                    text=f"⚡ 120 FPS ({COST_120_FPS} تحسين)",
-                    callback_data=f"fps:120:{token}",
+                    text=f"✨ 60 FPS + جودة 2x ({COST_60_UPSCALE} تحسين)",
+                    callback_data=f"proc:upscale2x:{token}",
                 ),
-            ]
+            ],
         ]
     )
     await message.reply(
-        f"🎬 اختر سرعة الفريمات المطلوبة (رصيدك الحالي: **{user['credits']}**):",
+        f"🎬 اختر نوع التحسين المطلوب (رصيدك الحالي: **{user['credits']}**):",
         parse_mode="Markdown",
         reply_markup=kb,
     )
 
 
-@router.callback_query(F.data.startswith("fps:"))
-async def handle_fps_choice(callback: CallbackQuery):
-    _, fps_str, token = callback.data.split(":")
-    target_fps = int(fps_str)
-    cost = COST_60_FPS if target_fps == 60 else COST_120_FPS
+@router.callback_query(F.data.startswith("proc:"))
+async def handle_process_choice(callback: CallbackQuery):
+    _, mode, token = callback.data.split(":")
+    if mode == "upscale2x":
+        upscale_factor = 2
+        cost = COST_60_UPSCALE
+        mode_label = "60 FPS + جودة 2x"
+    else:
+        upscale_factor = 1
+        cost = COST_60_FPS
+        mode_label = "60 FPS"
+
     user_id = callback.from_user.id
 
     job = pending_videos.pop(token, None)
@@ -448,8 +457,8 @@ async def handle_fps_choice(callback: CallbackQuery):
     active_jobs.add(user_id)
     await callback.answer()
     status_msg = await callback.message.edit_text(
-        f"⏳ **جاري رفع الفريمات إلى {target_fps} FPS بالذكاء الاصطناعي...**\n"
-        "يرجى الانتظار قليلاً (يستغرق عادةً 20–60 ثانية).",
+        f"⏳ **جاري المعالجة ({mode_label}) بالذكاء الاصطناعي...**\n"
+        "يرجى الانتظار قليلاً (يستغرق عادةً 20–90 ثانية).",
         parse_mode="Markdown",
     )
 
@@ -468,8 +477,8 @@ async def handle_fps_choice(callback: CallbackQuery):
             FAL_MODEL,
             arguments={
                 "video_url": uploaded_url,
-                "upscale_factor": 1,
-                "target_fps": target_fps,
+                "upscale_factor": upscale_factor,
+                "target_fps": 60,
                 "H264_output": True,
             },
         )
@@ -482,7 +491,7 @@ async def handle_fps_choice(callback: CallbackQuery):
         await increment_processed(user_id)
         updated_user = await get_or_create_user(user_id)
         caption = (
-            f"✅ **تم رفع الفريمات إلى {target_fps} FPS بنجاح!**\n"
+            f"✅ **تمت المعالجة ({mode_label}) بنجاح!**\n"
             f"• رصيدك المتبقي: **{updated_user['credits']} تحسين**"
         )
 
@@ -497,7 +506,7 @@ async def handle_fps_choice(callback: CallbackQuery):
         except Exception:
             await bot.send_video(
                 chat_id=callback.message.chat.id,
-                video=URLInputFile(output_url, filename=f"serv_{target_fps}fps.mp4"),
+                video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
                 caption=caption,
                 parse_mode="Markdown",
             )
