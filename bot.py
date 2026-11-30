@@ -5,13 +5,11 @@ import io
 import logging
 import os
 import secrets
-import tempfile
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-import aiohttp
 import asyncpg
 import fal_client
 from aiohttp import web
@@ -46,6 +44,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
 SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_store")
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "@Serv_plus1").strip()
+PURESMOOTHY_URL = "https://puresmoothy.netlify.app"
 BANK_INFO = os.getenv(
     "BANK_INFO",
     "• <b>تحويل بنكي (من أي بنك) — الآيبان:</b>\n"
@@ -64,8 +63,7 @@ COST_UPSCALE_ONLY = 1
 COST_60_UPSCALE = 2
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
-MAX_CONCURRENT_JOBS = 1
-TIKTOK_BITRATE_K = 15000
+MAX_CONCURRENT_JOBS = 2
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable.")
@@ -143,68 +141,6 @@ def force_join_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="✅ تحقّق من الاشتراك", callback_data="check_sub")],
         ]
     )
-
-
-async def boost_for_tiktok(video_bytes: bytes, target_fps: Optional[int] = None) -> bytes:
-    """إعادة إخراج الفيديو بمعدل بت ثابت وتوافق عالٍ مع تيك توك دون تغيير توقيت الفريمات."""
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = os.path.join(tmpdir, "input.mp4")
-            out_path = os.path.join(tmpdir, "tiktok_15m.mp4")
-
-            with open(in_path, "wb") as f:
-                f.write(video_bytes)
-
-            bitrate = f"{TIKTOK_BITRATE_K}k"
-            bufsize = f"{TIKTOK_BITRATE_K * 2}k"
-
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                in_path,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-b:v",
-                bitrate,
-                "-minrate",
-                bitrate,
-                "-maxrate",
-                bitrate,
-                "-bufsize",
-                bufsize,
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                out_path,
-            ]
-
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await proc.communicate()
-
-            if proc.returncode != 0 or not os.path.exists(out_path):
-                err_tail = stderr.decode(errors="ignore")[-300:]
-                logger.warning("FFmpeg fallback (%s): %s", proc.returncode, err_tail)
-                return video_bytes
-
-            with open(out_path, "rb") as f:
-                processed_bytes = f.read()
-
-            return processed_bytes if processed_bytes else video_bytes
-    except Exception as e:
-        logger.warning("FFmpeg exception fallback: %s", e)
-        return video_bytes
 
 
 # ====== قاعدة البيانات وترقيتها التلقائية ======
@@ -1282,7 +1218,6 @@ async def handle_process_choice(callback: CallbackQuery):
     )
 
     output_url = None
-    final_video_bytes: Optional[bytes] = None
     async with job_semaphore:
         try:
             buf = io.BytesIO()
@@ -1316,21 +1251,6 @@ async def handle_process_choice(callback: CallbackQuery):
                         await asyncio.sleep(3)
             if not output_url:
                 raise last_err
-
-            await status_msg.edit_text(
-                f"🎛️ <b>[████████░░] 80% — جاري تثبيت الجودة والبت ({TIKTOK_BITRATE_K}) لتيك توك...</b>",
-                parse_mode="HTML",
-            )
-
-            async with aiohttp.ClientSession() as session:
-                async with session.get(output_url) as resp:
-                    resp.raise_for_status()
-                    fal_video_bytes = await resp.read()
-
-            final_fps = fal_args_extra.get("target_fps")
-            final_video_bytes = await boost_for_tiktok(fal_video_bytes, target_fps=final_fps)
-            del fal_video_bytes
-            gc.collect()
 
             consecutive_fal_errors = 0
 
@@ -1366,71 +1286,50 @@ async def handle_process_choice(callback: CallbackQuery):
                 output_url,
             )
 
-        rate_kb = InlineKeyboardMarkup(
+        result_kb = InlineKeyboardMarkup(
             inline_keyboard=[
+                [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
                 [
                     InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                     InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
-                ]
+                ],
             ]
         )
 
         caption = (
             f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n"
-            f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
+            f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n"
+            f"💡 إذا حاب تثبت البت على 15000 قبل الرفع في تيك توك استخدم زر PureSmoothy بالأسفل."
         )
 
         sent = False
-        if final_video_bytes:
-            try:
-                await bot.send_document(
-                    chat_id=callback.message.chat.id,
-                    document=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=rate_kb,
-                )
-                sent = True
-            except Exception:
-                try:
-                    await bot.send_video(
-                        chat_id=callback.message.chat.id,
-                        video=BufferedInputFile(final_video_bytes, filename=f"serv_{mode}_tiktok.mp4"),
-                        caption=caption,
-                        parse_mode="HTML",
-                        reply_markup=rate_kb,
-                    )
-                    sent = True
-                except Exception:
-                    pass
-
-        if not sent and output_url:
+        try:
+            await bot.send_video(
+                chat_id=callback.message.chat.id,
+                video=output_url,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=result_kb,
+            )
+            sent = True
+        except Exception:
             try:
                 await bot.send_video(
                     chat_id=callback.message.chat.id,
-                    video=output_url,
+                    video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
                     caption=caption,
                     parse_mode="HTML",
-                    reply_markup=rate_kb,
+                    reply_markup=result_kb,
                 )
                 sent = True
             except Exception:
-                try:
-                    await bot.send_video(
-                        chat_id=callback.message.chat.id,
-                        video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
-                        caption=caption,
-                        parse_mode="HTML",
-                        reply_markup=rate_kb,
-                    )
-                    sent = True
-                except Exception:
-                    pass
+                pass
 
         if not sent:
             dl_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)],
+                    [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
                     [
                         InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                         InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
@@ -1446,6 +1345,7 @@ async def handle_process_choice(callback: CallbackQuery):
                     "1️⃣ اضغط <b>تحميل الفيديو</b> بالأسفل.\n"
                     "2️⃣ اضغط <b>المشاركة (Share)</b> ← <b>حفظ في الملفات (Save to Files)</b>.\n"
                     "3️⃣ افتح <b>الملفات</b> ← اضغط الفيديو ← <b>حفظ الفيديو</b> للاستوديو.\n\n"
+                    "💡 لتثبيت البت على 15000 قبل تيك توك، افتح <b>PureSmoothy</b> من الزر بالأسفل.\n"
                     "⚠️ <i>احفظ المقطع الآن لأن الرابط مؤقت.</i>\n"
                     f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
                 ),
@@ -1458,7 +1358,6 @@ async def handle_process_choice(callback: CallbackQuery):
         except Exception:
             pass
     finally:
-        final_video_bytes = None
         active_jobs.discard(user_id)
         gc.collect()
 
