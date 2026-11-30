@@ -35,8 +35,8 @@ FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
 SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_store")
 
 # ====== إعدادات الباقة وحماية الربح ======
-FREE_TRIAL_CREDITS = 1      # 1 تحسين مجاني للمستخدم الجديد
-FREE_MAX_DURATION = 7       # أقصى مدة للمجاني (7 ثواني)
+FREE_TRIAL_CREDITS = 1      # 1 تجربة مجانية للمستخدم الجديد (60 FPS)
+FREE_MAX_DURATION = 7       # أقصى مدة للتجربة المجانية (7 ثواني)
 PAID_MAX_DURATION = 15      # أقصى مدة للمشترك (15 ثانية)
 MAX_FILE_SIZE_MB = 20       # حد تليجرام للبوتات
 COST_60_FPS = 1             # تكلفة 60 فريم
@@ -143,7 +143,7 @@ async def increment_processed(user_id: int):
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💎 الاشتراك (5$ = 50 تحسين)", callback_data="menu_sub")],
+            [InlineKeyboardButton(text="💎 الباقات والاشتراك (تبدأ من 3$)", callback_data="menu_sub")],
             [
                 InlineKeyboardButton(text="🔑 تفعيل كود شحن", callback_data="menu_redeem"),
                 InlineKeyboardButton(text="📊 رصيدي", callback_data="menu_balance"),
@@ -159,8 +159,15 @@ async def cmd_start(message: Message, state: FSMContext):
     user = await get_or_create_user(message.from_user.id)
     max_sec = PAID_MAX_DURATION if user["is_paid"] else FREE_MAX_DURATION
 
+    trial_note = (
+        "🎁 **لديك تجربة مجانية واحدة لرفع الفريمات إلى 60 FPS!**\n\n"
+        if not user["is_paid"] and user["credits"] > 0
+        else ""
+    )
+
     text = (
         "🎬 **أهلاً بك في بوت رفع الفريمات والجودة بالذكاء الاصطناعي (Topaz AI)**\n\n"
+        f"{trial_note}"
         "أرسل أي مقطع فيديو مباشرة وسأرفع لك الفريمات إلى **60 FPS** مع خيار **رفع الجودة 2x** بنعومة حقيقية.\n\n"
         f"• رصيدك الحالي: **{user['credits']} تحسين**\n"
         f"• أقصى مدة للمقطع: **{max_sec} ثانية**\n"
@@ -190,11 +197,15 @@ async def cb_balance(callback: CallbackQuery):
 async def cb_subscribe(callback: CallbackQuery):
     support_handle = SUPPORT_USER.lstrip("@")
     text = (
-        "💎 <b>باقة الاشتراك — 5$ فقط</b>\n\n"
-        "• تحصل على <b>50 تحسين</b> بالذكاء الاصطناعي.\n"
+        "💎 <b>باقات الاشتراك — تبدأ من 3$ فقط</b>\n\n"
+        "• <b>3$</b>  ⬅️  <b>3 تحسينات</b>\n"
+        "• <b>5$</b>  ⬅️  <b>6 تحسينات</b>\n"
+        "• <b>10$</b> ⬅️  <b>13 تحسين</b>\n"
+        "• <b>20$</b> ⬅️  <b>30 تحسين</b> 🔥 (الأفضل قيمة)\n\n"
+        "✨ <b>مميزات الاشتراك:</b>\n"
         "• رفع الفريمات إلى <b>60 FPS</b> (1 تحسين) أو <b>60 FPS + جودة 2x</b> (2 تحسين).\n"
         f"• مدة مقطع تصل إلى <b>{PAID_MAX_DURATION} ثانية</b>.\n"
-        "• أولوية وسرعة عالية في المعالجة.\n\n"
+        "• جودة أصلية بدون ضغط وأولوية في المعالجة.\n\n"
         f"📩 للاشتراك والحصول على كود التفعيل، تواصل معنا: @{support_handle}\n"
         f"وأرسل رقم حسابك: <code>{callback.from_user.id}</code>"
     )
@@ -285,7 +296,7 @@ def is_admin(user_id: int) -> bool:
 async def cmd_gen(message: Message, command: CommandObject):
     if not is_admin(message.from_user.id):
         return
-    credits = 50
+    credits = 30
     if command.args and command.args.strip().isdigit():
         credits = int(command.args.strip())
 
@@ -305,7 +316,7 @@ async def cmd_add(message: Message, command: CommandObject):
     if not is_admin(message.from_user.id):
         return
     if not command.args or len(command.args.split()) < 2:
-        await message.answer("الاستخدام: `/add آيدي_العميل 50`", parse_mode="Markdown")
+        await message.answer("الاستخدام: `/add آيدي_العميل 30`", parse_mode="Markdown")
         return
 
     parts = command.args.split()
@@ -371,7 +382,7 @@ async def handle_video(message: Message):
 
     if user["credits"] <= 0:
         await message.answer(
-            "⚠️ **رصيدك انتهى (0 تحسين).**\nاشترك الآن بـ 5$ واحصل على 50 تحسين!",
+            "⚠️ **رصيدك انتهى (0 تحسين).**\nاشترك الآن بباقات تبدأ من **3$** واستمر في تحسين مقاطعك!",
             parse_mode="Markdown",
             reply_markup=main_menu_kb(),
         )
@@ -439,6 +450,14 @@ async def handle_process_choice(callback: CallbackQuery):
         mode_label = "60 FPS"
 
     user_id = callback.from_user.id
+    user = await get_or_create_user(user_id)
+
+    if mode == "upscale2x" and not user["is_paid"] and user["credits"] < cost:
+        await callback.answer(
+            "التجربة المجانية تدعم 60 FPS فقط. اشترك لتفعيل جودة 2x!",
+            show_alert=True,
+        )
+        return
 
     job = pending_videos.pop(token, None)
     if not job or job["user_id"] != user_id:
@@ -500,7 +519,7 @@ async def handle_process_choice(callback: CallbackQuery):
         active_jobs.discard(user_id)
         return
 
-    # 3) بعد نجاح المعالجة: إرسال الفيديو أو رابط تحميل مباشر إذا تجاوز حد تليجرام (50MB)
+    # 3) بعد نجاح المعالجة: إرسال الفيديو أو رابط تحميل مباشر مع شرح الحفظ
     try:
         await increment_processed(user_id)
         updated_user = await get_or_create_user(user_id)
@@ -540,8 +559,12 @@ async def handle_process_choice(callback: CallbackQuery):
                 chat_id=callback.message.chat.id,
                 text=(
                     f"✅ <b>تمت المعالجة ({mode_label}) بأعلى جودة!</b>\n\n"
-                    "📦 حجم الملف الناتج أكبر من حد تليجرام (50MB) بسبب الدقة العالية، "
-                    "اضغط الزر تحت لتحميله فوراً بجودته الأصلية بدون أي ضغط:\n\n"
+                    "📦 حجم الملف كبير بسبب الدقة العالية (أكبر من حد تليجرام)، "
+                    "اضغط الزر تحت لتحميله بجودته الأصلية بدون ضغط.\n\n"
+                    "📲 <b>طريقة حفظ الفيديو في جوالك:</b>\n"
+                    "1️⃣ اضغط على زر <b>تحميل الفيديو</b> بالأسفل.\n"
+                    "2️⃣ بعد ما يفتح الرابط، اضغط زر <b>المشاركة (Share)</b> ثم اختر <b>حفظ في الملفات (Save to Files)</b>.\n"
+                    "3️⃣ افتح تطبيق <b>الملفات</b> واضغط على الفيديو ثم اختر <b>حفظ الفيديو</b> ليظهر في الاستوديو.\n\n"
                     f"• رصيدك المتبقي: <b>{updated_user['credits']} تحسين</b>"
                 ),
                 parse_mode="HTML",
