@@ -2,16 +2,15 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 import subprocess
 import os
+import time
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9138391163:AAHpGH7LyLBaktjS7sdSiQ3ytIxf0GalGqs")
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# الحد الأقصى لمدة الفيديو بالثواني للخطة المجانية
 MAX_DURATION = 15
 
-# خادم ويب خفيف لإبقاء الاستضافة السحابية نشطة
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -57,56 +56,4 @@ def process_fps(call):
     target_fps = call.data.split("_")[1]
     video_msg = call.message.reply_to_message
 
-    if not video_msg or not video_msg.video:
-        bot.answer_callback_query(call.id, "انتهت صلاحية الرسالة، أرسل الفيديو مجدداً.")
-        return
-
-    bot.edit_message_text(
-        f"⏳ جاري رفع الفريمات إلى {target_fps}fps مجاناً...\nقد يستغرق الأمر من 15 إلى 45 ثانية.",
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id
-    )
-
-    file_id = video_msg.video.file_id
-    input_path = f"in_{file_id}.mp4"
-    output_path = f"out_{target_fps}_{file_id}.mp4"
-
-    try:
-        file_info = bot.get_file(file_id)
-        downloaded_file = bot.download_file(file_info.file_path)
-        with open(input_path, 'wb') as f:
-            f.write(downloaded_file)
-
-        cmd = [
-            "ffmpeg", "-y", "-i", input_path,
-            "-vf", f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-            "-c:a", "copy", output_path
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        with open(output_path, 'rb') as video_file:
-            bot.send_video(
-                call.message.chat.id,
-                video_file,
-                caption=f"✅ تم التحويل إلى **{target_fps} فريم** بنجاح!\nبواسطة **سيرف | SERV**",
-                parse_mode="Markdown",
-                reply_to_message_id=video_msg.message_id
-            )
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-
-    except Exception as e:
-        bot.edit_message_text(
-            "❌ حدث خطأ أثناء معالجة الفيديو، تأكد من أن المقطع قصير وحاول مجدداً.",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id
-        )
-    finally:
-        for path in [input_path, output_path]:
-            if os.path.exists(path):
-                os.remove(path)
-
-if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
-    print("البوت يعمل الآن...")
-    bot.infinity_polling()
+    if not video_msg or not video_msg.
