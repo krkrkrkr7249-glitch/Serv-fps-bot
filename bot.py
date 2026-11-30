@@ -29,10 +29,10 @@ def run_health_server():
 def send_welcome(message):
     bot.reply_to(
         message,
-        "أهلاً بك في بوت **سيرف | SERV** السريع لرفع الفريمات وتحسين الجودة 🌴\n\n"
+        "أهلاً بك في بوت **سيرف | SERV** لرفع الفريمات وتحسين الجودة 🌴\n\n"
         f"أرسل أي مقطع فيديو (بحد أقصى {MAX_DURATION} ثانية) واختر المعالجة المطلوبة:\n"
-        "• **60 فريم ⚡** (سلاسة حركة سريعة)\n"
-        "• **تحسين الجودة HDR 🎨** (توضيح التفاصيل والألوان)\n"
+        "• **60 فريم ⚡** (سلاسة حركة طبيعية)\n"
+        "• **تحسين الجودة HDR 🎨** (وضوح وتوازن إضاءة)\n"
         "• **60 فريم + HDR 👑** (الجودة الكاملة)\n"
         f"• **120 فريم 🔥** (للمقاطع حتى {MAX_DURATION_120} ثوانٍ)",
         parse_mode="Markdown"
@@ -86,7 +86,7 @@ def process_video(call):
     label_text = labels.get(mode, mode)
 
     bot.edit_message_text(
-        f"⚡ جاري تنفيذ **{label_text}** بأقصى سرعة...",
+        f"⚡ جاري تنفيذ **{label_text}**...",
         chat_id=call.message.chat.id,
         message_id=call.message.message_id,
         parse_mode="Markdown"
@@ -96,17 +96,17 @@ def process_video(call):
     input_path = f"in_{file_id}.mp4"
     output_path = f"out_{mode}_{file_id}.mp4"
 
-    hdr_filter = "unsharp=5:5:1.0:5:5:0.0,eq=contrast=1.12:saturation=1.22:brightness=0.02"
+    # فلتر تحسين جودة متوازن يبرز التفاصيل في الليل والنهار بدون تعتيم
+    hdr_filter = "hqdn3d=1.2:1.2:4:4,unsharp=5:5:0.45:5:5:0.0,eq=gamma=1.06:contrast=1.04:saturation=1.10"
 
-    # يحافظ على دقة المقطع الأصلية (حتى 1080p) ويعالج الفريمات بسرعة عالية
     if mode == "hdr":
-        vf_chain = hdr_filter
+        vf_chain = f"{hdr_filter},setsar=1"
     elif mode == "60":
-        vf_chain = "minterpolate=fps=60:mi_mode=blend"
+        vf_chain = "minterpolate=fps=60:mi_mode=blend,setsar=1"
     elif mode == "60hdr":
-        vf_chain = f"minterpolate=fps=60:mi_mode=blend,{hdr_filter}"
+        vf_chain = f"minterpolate=fps=60:mi_mode=blend,{hdr_filter},setsar=1"
     elif mode == "120":
-        vf_chain = "minterpolate=fps=120:mi_mode=blend"
+        vf_chain = "minterpolate=fps=120:mi_mode=blend,setsar=1"
 
     try:
         file_info = bot.get_file(file_id)
@@ -117,7 +117,7 @@ def process_video(call):
         cmd = [
             "ffmpeg", "-y", "-threads", "2", "-i", input_path,
             "-vf", vf_chain,
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "fastdecode", "-crf", "22",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "fastdecode", "-crf", "21",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-c:a", "copy", output_path
         ]
@@ -147,7 +147,7 @@ def process_video(call):
 
 if __name__ == "__main__":
     threading.Thread(target=run_health_server, daemon=True).start()
-    time.sleep(6)
+    time.sleep(12)
     bot.remove_webhook()
-    print("البوت السريع يعمل الآن...")
+    print("البوت المعدّل يعمل الآن...")
     bot.infinity_polling(skip_pending=True)
