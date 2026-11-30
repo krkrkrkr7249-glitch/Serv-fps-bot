@@ -462,6 +462,7 @@ async def handle_process_choice(callback: CallbackQuery):
         parse_mode="Markdown",
     )
 
+    output_url = None
     try:
         # 1) تحميل الفيديو من تليجرام إلى الذاكرة ورفعه لسيرفرات fal.ai
         buf = io.BytesIO()
@@ -488,31 +489,6 @@ async def handle_process_choice(callback: CallbackQuery):
         if not output_url:
             raise RuntimeError(f"Unexpected fal.ai response: {result}")
 
-        await increment_processed(user_id)
-        updated_user = await get_or_create_user(user_id)
-        caption = (
-            f"✅ **تمت المعالجة ({mode_label}) بنجاح!**\n"
-            f"• رصيدك المتبقي: **{updated_user['credits']} تحسين**"
-        )
-
-        # 3) إرسال مباشر من سيرفرات fal إلى تليجرام لسرعة أعلى
-        try:
-            await bot.send_video(
-                chat_id=callback.message.chat.id,
-                video=output_url,
-                caption=caption,
-                parse_mode="Markdown",
-            )
-        except Exception:
-            await bot.send_video(
-                chat_id=callback.message.chat.id,
-                video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
-                caption=caption,
-                parse_mode="Markdown",
-            )
-
-        await status_msg.delete()
-
     except Exception as e:
         logger.exception("Processing failed for user %s: %s", user_id, e)
         await refund_credits(user_id, cost)
@@ -521,6 +497,61 @@ async def handle_process_choice(callback: CallbackQuery):
             "جرب إرسال المقطع مرة ثانية أو تأكد إنه بصيغة MP4 عادية.",
             parse_mode="Markdown",
         )
+        active_jobs.discard(user_id)
+        return
+
+    # 3) بعد نجاح المعالجة: إرسال الفيديو أو رابط تحميل مباشر إذا تجاوز حد تليجرام (50MB)
+    try:
+        await increment_processed(user_id)
+        updated_user = await get_or_create_user(user_id)
+        caption = (
+            f"✅ **تمت المعالجة ({mode_label}) بنجاح!**\n"
+            f"• رصيدك المتبقي: **{updated_user['credits']} تحسين**"
+        )
+
+        sent = False
+        try:
+            await bot.send_video(
+                chat_id=callback.message.chat.id,
+                video=output_url,
+                caption=caption,
+                parse_mode="Markdown",
+            )
+            sent = True
+        except Exception:
+            try:
+                await bot.send_video(
+                    chat_id=callback.message.chat.id,
+                    video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
+                    caption=caption,
+                    parse_mode="Markdown",
+                )
+                sent = True
+            except Exception as send_err:
+                logger.warning("Video too large for Telegram, sending direct link: %s", send_err)
+
+        if not sent:
+            dl_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)]
+                ]
+            )
+            await bot.send_message(
+                chat_id=callback.message.chat.id,
+                text=(
+                    f"✅ <b>تمت المعالجة ({mode_label}) بأعلى جودة!</b>\n\n"
+                    "📦 حجم الملف الناتج أكبر من حد تليجرام (50MB) بسبب الدقة العالية، "
+                    "اضغط الزر تحت لتحميله فوراً بجودته الأصلية بدون أي ضغط:\n\n"
+                    f"• رصيدك المتبقي: <b>{updated_user['credits']} تحسين</b>"
+                ),
+                parse_mode="HTML",
+                reply_markup=dl_kb,
+            )
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
     finally:
         active_jobs.discard(user_id)
 
