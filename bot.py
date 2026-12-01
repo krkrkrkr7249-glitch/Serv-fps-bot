@@ -41,7 +41,12 @@ BOT_TOKEN = (
 )
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
-FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
+
+# موديلات fal.ai
+FAL_FPS_MODEL = os.getenv("FAL_MODEL", "fal-ai/topaz/upscale/video")
+FAL_PRECISION_MODEL = "topaz/upscale/video/precision"
+FAL_GENERATIVE_MODEL = "topaz/upscale/video/generative"
+
 SUPPORT_USER = os.getenv("SUPPORT_USER", "@serv_store")
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "@Serv_plus1").strip()
 PURESMOOTHY_URL = "https://puresmoothy.netlify.app"
@@ -58,8 +63,11 @@ FREE_TRIAL_CREDITS = 1
 MAX_DURATION = 30
 SHORT_VIDEO_LIMIT = 15
 MAX_FILE_SIZE_MB = 20
-COST_60_FPS = 1
-COST_4K = 2
+
+COST_60_FPS = 1       # 60 FPS فقط (حتى 15 ثانية)
+COST_4K_RHEA = 2      # 4K حاد — Topaz Rhea (حتى 15 ثانية)
+COST_4K_VIP = 6       # 4K خارق VIP — Starlight Sharp (حتى 15 ثانية)
+
 TIKTOK_REWARD_CREDITS = 5
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
@@ -139,8 +147,8 @@ def force_join_kb() -> InlineKeyboardMarkup:
     ch = FORCE_CHANNEL.lstrip("@")
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📢 اشترك في القناة أولاً", url=f"https://t.me/{ch}")],
-            [InlineKeyboardButton(text="✅ تحقّق من الاشتراك", callback_data="check_sub")],
+            [InlineKeyboardButton(text="📢 انضم للقناة أولاً", url=f"https://t.me/{ch}")],
+            [InlineKeyboardButton(text="✅ تحقّق من الانضمام", callback_data="check_sub")],
         ]
     )
 
@@ -155,20 +163,22 @@ def cleanup_pending_videos():
         pending_videos.pop(k, None)
 
 
-def resolve_4k_upscale_factor(width: int, height: int) -> int:
-    """اختيار معامل الرفع الأنسب للوصول إلى 4K حقيقي دون إهدار موارد."""
+def resolve_4k_upscale_factor(width: int, height: int) -> float:
+    """اختيار معامل الرفع الأنسب للوصول إلى 4K حقيقي (2160p/3840p)."""
     max_dim = max(width or 0, height or 0)
-    if max_dim >= 2160:
-        return 1
-    if max_dim >= 1280:
-        return 2
-    return 4
+    if max_dim >= 3000:
+        return 1.0
+    if max_dim >= 1400:
+        return 2.0
+    if max_dim >= 900:
+        return 3.0
+    return 4.0
 
 
 def tiktok_60fps_guide_text() -> str:
     support_handle = SUPPORT_USER.lstrip("@")
     return (
-        "🎬 <b>شرح نشر مقطع 60 فريم في تيك توك</b>\n"
+        "🎬 <b>شرح نشر مقطع 60 فريم / 4K في تيك توك</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"1️⃣ أرسل المقطع للموقع: <code>{PURESMOOTHY_URL}</code>\n"
         "2️⃣ بعدها احفظ المقطع في <b>الملفات</b>.\n"
@@ -436,7 +446,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
 
     if not await check_force_join(user_id):
         await message.answer(
-            "📢 <b>يرجى الاشتراك في قناتنا أولاً لاستخدام البوت والتجربة المجانية:</b>",
+            "📢 <b>يرجى الانضمام لقناتنا أولاً لاستخدام البوت والتجربة المجانية:</b>",
             parse_mode="HTML",
             reply_markup=force_join_kb(),
         )
@@ -450,12 +460,13 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     )
 
     text = (
-        "✨ <b>متجر سيرف (SERV) — 60 FPS ورفع الجودة إلى 4K حقيقي</b>\n"
+        "✨ <b>متجر سيرف (SERV) — 60 FPS و 4K حقيقي بالذكاء الاصطناعي</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{trial_note}"
-        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
-        "• <b>رفع إلى 60 FPS</b> لحركة ناعمة\n"
-        "• <b>رفع الجودة إلى 4K حقيقي</b> بالذكاء الاصطناعي\n\n"
+        "🎬 أرسل أي مقطع فيديو (ويُفضّل كـ <b>ملف Document</b> لأعلى حدة) واختر:\n"
+        "• <b>🚀 60 FPS</b> — نعومة فريمات عالية\n"
+        "• <b>✨ 4K حاد (Rhea)</b> — رفع دقة وتفاصيل حادة حقيقية\n"
+        "• <b>👑 4K خارق VIP (Starlight Sharp)</b> — إعادة بناء تفاصيل خارقة لأقوى نتيجة\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
         f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
@@ -466,9 +477,9 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
 @router.callback_query(F.data == "check_sub")
 async def cb_check_sub(callback: CallbackQuery):
     if await check_force_join(callback.from_user.id):
-        await callback.message.edit_text("✅ تم التحقق من اشتراكك! أرسل /start الآن للبدء.")
+        await callback.message.edit_text("✅ تم التحقق بنجاح! أرسل /start الآن للبدء.")
     else:
-        await callback.answer("لم تشترك في القناة بعد!", show_alert=True)
+        await callback.answer("لم تنضم للقناة بعد!", show_alert=True)
 
 
 @router.callback_query(F.data == "menu_tiktok_guide")
@@ -556,9 +567,11 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>5$</b>  ⬅️  <b>6 تحسينات</b> (~0.83$ / تحسين)\n"
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
-        "⚡ <b>تكلفة التحسين حسب المدة:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>4K حقيقي</b> (2)\n"
-        "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
+        "⚡ <b>تكلفة التحسين (للمقاطع حتى 15 ثانية):</b>\n"
+        f"• <b>60 FPS</b>: {COST_60_FPS} تحسين\n"
+        f"• <b>4K حاد (Rhea)</b>: {COST_4K_RHEA} تحسينات\n"
+        f"• <b>4K خارق VIP (Starlight Sharp)</b>: {COST_4K_VIP} تحسينات\n"
+        "• <i>المقاطع من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً</i>\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
         f"<code>طلب باقة تحسينات | الآيدي: {uid}</code>\n\n"
@@ -660,7 +673,7 @@ async def cb_help(callback: CallbackQuery):
         "🤖 <b>الأندرويد:</b>\n"
         "1. اضغط <b>تحميل الفيديو</b> لينزل في مجلد <b>Downloads</b>.\n"
         "2. افتحه من معرض الصور أو تطبيق الملفات.\n\n"
-        "💡 أرسل الفيديو كـ <b>ملف (Document)</b> للحفاظ على جودته الأصلية قبل المعالجة.",
+        "💡 <b>نصيحة مهمة للـ 4K:</b> أرسل الفيديو كـ <b>ملف (Document)</b> عشان ما يضغطه تليجرام قبل المعالجة وتطلع الحدة بأعلى مستوى.",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -1184,17 +1197,19 @@ async def handle_video(message: Message):
         return
 
     if not await check_force_join(user_id):
-        await message.answer("📢 اشترك في القناة أولاً لاستخدام البوت:", reply_markup=force_join_kb())
+        await message.answer("📢 انضم للقناة أولاً لاستخدام البوت:", reply_markup=force_join_kb())
         return
 
     if message.video:
         media = message.video
         duration = media.duration or 0
         width, height = media.width, media.height
+        doc_tip = "\n💡 <i>لأعلى حدة 4K، أرسل المقطع كـ ملف (Document) بدون ضغط.</i>"
     elif message.document and (message.document.mime_type or "").startswith("video/"):
         media = message.document
         duration = 0
         width, height = 0, 0
+        doc_tip = ""
     else:
         return
 
@@ -1218,7 +1233,8 @@ async def handle_video(message: Message):
 
     multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
     cost_fps = COST_60_FPS * multiplier
-    cost_4k = COST_4K * multiplier
+    cost_rhea = COST_4K_RHEA * multiplier
+    cost_vip = COST_4K_VIP * multiplier
     upscale_factor = resolve_4k_upscale_factor(width, height)
 
     token = secrets.token_hex(4)
@@ -1230,26 +1246,27 @@ async def handle_video(message: Message):
         "height": height,
         "upscale_factor": upscale_factor,
         "cost_fps": cost_fps,
-        "cost_4k": cost_4k,
+        "cost_rhea": cost_rhea,
+        "cost_vip": cost_vip,
         "created_at": time.monotonic(),
     }
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=f"🚀 رفع إلى 60 FPS ({cost_fps} تحسين)", callback_data=f"proc:fps60:{token}")],
-            [InlineKeyboardButton(text=f"✨ رفع الجودة إلى 4K حقيقي ({cost_4k} تحسينات)", callback_data=f"proc:4k:{token}")],
+            [InlineKeyboardButton(text=f"✨ 4K حاد — Rhea ({cost_rhea} تحسينات)", callback_data=f"proc:4k_rhea:{token}")],
+            [InlineKeyboardButton(text=f"👑 4K خارق VIP — Starlight ({cost_vip} تحسينات)", callback_data=f"proc:4k_vip:{token}")],
             [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
         ]
     )
 
     dims = f"{width}x{height} | " if width and height else ""
     dur_txt = f"{duration} ثانية" if duration else "ملف أصلي (بدون ضغط)"
-    est_time = "30–60 ثانية" if multiplier == 1 else "60–120 ثانية"
 
     await message.reply(
         f"🎬 <b>تفاصيل المقطع:</b> {dims}{dur_txt} | {file_size_mb:.1f} MB\n"
-        f"⏱️ الوقت المتوقع: <b>{est_time}</b> | رصيدك: <b>{user['credits']}</b>\n\n"
-        "اختر المطلوب:",
+        f"💳 رصيدك الحالي: <b>{user['credits']} تحسين</b>{doc_tip}\n\n"
+        "اختر نوع المعالجة المطلوب:",
         parse_mode="HTML",
         reply_markup=kb,
     )
@@ -1297,16 +1314,39 @@ async def handle_process_choice(callback: CallbackQuery):
         return
 
     multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
-    is_4k = mode == "4k"
-    if is_4k:
-        cost = job.get("cost_4k") or (COST_4K * multiplier)
-        mode_label = "4K حقيقي"
-        upscale_factor = job.get("upscale_factor") or resolve_4k_upscale_factor(job.get("width", 0), job.get("height", 0))
-        fal_args_extra = {"upscale_factor": upscale_factor}
+    upscale_factor = job.get("upscale_factor") or resolve_4k_upscale_factor(job.get("width", 0), job.get("height", 0))
+
+    if mode == "4k_vip":
+        cost = job.get("cost_vip") or (COST_4K_VIP * multiplier)
+        mode_label = "4K خارق VIP (Starlight Sharp)"
+        endpoint = FAL_GENERATIVE_MODEL
+        fal_args_extra = {
+            "model": "Starlight Sharp",
+            "upscale_factor": upscale_factor,
+        }
+        is_4k = True
+        eta_note = "قد يستغرق 1–3 دقائق بسبب إعادة بناء التفاصيل بدقة 4K..."
+    elif mode == "4k_rhea":
+        cost = job.get("cost_rhea") or (COST_4K_RHEA * multiplier)
+        mode_label = "4K حاد (Topaz Rhea)"
+        endpoint = FAL_PRECISION_MODEL
+        fal_args_extra = {
+            "model": "Rhea",
+            "upscale_factor": upscale_factor,
+            "recover_detail": 0.85,
+        }
+        is_4k = True
+        eta_note = "جاري استخراج التفاصيل ورفع الدقة إلى 4K حقيقي..."
     else:
         cost = job.get("cost_fps") or (COST_60_FPS * multiplier)
         mode_label = "60 FPS"
-        fal_args_extra = {"upscale_factor": 1, "target_fps": 60}
+        endpoint = FAL_FPS_MODEL
+        fal_args_extra = {
+            "upscale_factor": 1,
+            "target_fps": 60,
+        }
+        is_4k = False
+        eta_note = "جاري رفع الفريمات إلى 60 FPS..."
 
     user, _ = await get_or_create_user(user_id)
     if user["credits"] < cost:
@@ -1335,7 +1375,7 @@ async def handle_process_choice(callback: CallbackQuery):
             del buf
 
             await status_msg.edit_text(
-                f"🚀 <b>[██████░░░░] 60% — جاري المعالجة بالذكاء الاصطناعي ({mode_label})...</b>",
+                f"🚀 <b>[██████░░░░] 60% — {eta_note}</b>",
                 parse_mode="HTML",
             )
 
@@ -1347,7 +1387,7 @@ async def handle_process_choice(callback: CallbackQuery):
             for attempt in range(2):
                 try:
                     args = {"video_url": uploaded_url, "H264_output": True, **fal_args_extra}
-                    result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
+                    result = await fal_client.subscribe_async(endpoint, arguments=args)
                     video_obj = result.get("video") if isinstance(result, dict) else None
                     output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
                     if output_url:
@@ -1367,7 +1407,7 @@ async def handle_process_choice(callback: CallbackQuery):
             record_error(f"User {user_id}: {e}")
             await refund_credits(user_id, cost)
             consecutive_fal_errors += 1
-            await notify_admin(f"⚠️ <b>خطأ معالجة</b> للمستخدم <code>{user_id}</code>:\n<code>{str(e)[:400]}</code>")
+            await notify_admin(f"⚠️ <b>خطأ معالجة ({mode_label})</b> للمستخدم <code>{user_id}</code>:\n<code>{str(e)[:400]}</code>")
             if consecutive_fal_errors >= 3:
                 maintenance_mode = True
                 await notify_admin("🚨 <b>تنبيه عاجل:</b> فشلت 3 مقاطع متتالية! تم تفعيل وضع الصيانة تلقائياً لحماية البوت. تأكد من رصيد fal.ai.")
@@ -1443,7 +1483,7 @@ async def handle_process_choice(callback: CallbackQuery):
         if not sent:
             dl_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)],
+                    [InlineKeyboardButton(text="⬇️ تحميل الفيديو بدقة 4K الكاملة (بدون ضغط)", url=output_url)],
                     [InlineKeyboardButton(text="🌐 فتح الموقع (PureSmoothy)", url=PURESMOOTHY_URL)],
                     [InlineKeyboardButton(text="📩 التواصل للشرح (@serv_store)", url=f"https://t.me/{support_handle}")],
                     [
@@ -1456,7 +1496,7 @@ async def handle_process_choice(callback: CallbackQuery):
                 chat_id=callback.message.chat.id,
                 text=(
                     f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n\n"
-                    "📦 اضغط الزر تحت لتحميل الفيديو بدقته الكاملة دون ضغط تليجرام.\n\n"
+                    "📦 لتحافظ على حدة وتفاصيل الـ 4K بدون ضغط تليجرام، حمّل الفيديو مباشرة من الزر بالأسفل.\n\n"
                     "📲 <b>طريقة الحفظ في جوالك:</b>\n"
                     "1️⃣ اضغط <b>تحميل الفيديو</b> بالأسفل.\n"
                     "2️⃣ اضغط <b>المشاركة (Share)</b> ← <b>حفظ في الملفات (Save to Files)</b>.\n"
