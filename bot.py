@@ -59,6 +59,7 @@ MAX_DURATION = 30
 SHORT_VIDEO_LIMIT = 15
 MAX_FILE_SIZE_MB = 20
 COST_60_FPS = 1
+COST_4K = 2
 TIKTOK_REWARD_CREDITS = 5
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
@@ -152,6 +153,16 @@ def cleanup_pending_videos():
     ]
     for k in expired:
         pending_videos.pop(k, None)
+
+
+def resolve_4k_upscale_factor(width: int, height: int) -> int:
+    """اختيار معامل الرفع الأنسب للوصول إلى 4K حقيقي دون إهدار موارد."""
+    max_dim = max(width or 0, height or 0)
+    if max_dim >= 2160:
+        return 1
+    if max_dim >= 1280:
+        return 2
+    return 4
 
 
 def tiktok_60fps_guide_text() -> str:
@@ -439,10 +450,12 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     )
 
     text = (
-        "✨ <b>متجر سيرف (SERV) — بوت رفع الفريمات إلى 60 FPS</b>\n"
+        "✨ <b>متجر سيرف (SERV) — 60 FPS ورفع الجودة إلى 4K حقيقي</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{trial_note}"
-        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) لرفعه إلى <b>60 FPS</b> بحركة ناعمة.\n\n"
+        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
+        "• <b>رفع إلى 60 FPS</b> لحركة ناعمة\n"
+        "• <b>رفع الجودة إلى 4K حقيقي</b> بالذكاء الاصطناعي\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
         f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
@@ -543,12 +556,12 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>5$</b>  ⬅️  <b>6 تحسينات</b> (~0.83$ / تحسين)\n"
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
-        "⚡ <b>تكلفة رفع الفريمات (60 FPS):</b>\n"
-        "• حتى 15 ثانية: <b>1 تحسين</b>\n"
-        "• من 16 إلى 30 ثانية: <b>2 تحسين</b>\n\n"
+        "⚡ <b>تكلفة التحسين حسب المدة:</b>\n"
+        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>4K حقيقي</b> (2)\n"
+        "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
-        f"<code>طلب باقة 60 FPS | الآيدي: {uid}</code>\n\n"
+        f"<code>طلب باقة تحسينات | الآيدي: {uid}</code>\n\n"
         f"📩 أرسل الإيصال مع الرسالة أعلاه إلى: @{support_handle}"
     )
     kb = InlineKeyboardMarkup(
@@ -1204,20 +1217,27 @@ async def handle_video(message: Message):
         return
 
     multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
-    cost = COST_60_FPS * multiplier
+    cost_fps = COST_60_FPS * multiplier
+    cost_4k = COST_4K * multiplier
+    upscale_factor = resolve_4k_upscale_factor(width, height)
 
     token = secrets.token_hex(4)
     pending_videos[token] = {
         "user_id": user_id,
         "file_id": media.file_id,
         "duration": duration,
-        "cost": cost,
+        "width": width,
+        "height": height,
+        "upscale_factor": upscale_factor,
+        "cost_fps": cost_fps,
+        "cost_4k": cost_4k,
         "created_at": time.monotonic(),
     }
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 رفع إلى 60 FPS ({cost} تحسين)", callback_data=f"fps60:{token}")],
+            [InlineKeyboardButton(text=f"🚀 رفع إلى 60 FPS ({cost_fps} تحسين)", callback_data=f"proc:fps60:{token}")],
+            [InlineKeyboardButton(text=f"✨ رفع الجودة إلى 4K حقيقي ({cost_4k} تحسينات)", callback_data=f"proc:4k:{token}")],
             [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
         ]
     )
@@ -1229,7 +1249,7 @@ async def handle_video(message: Message):
     await message.reply(
         f"🎬 <b>تفاصيل المقطع:</b> {dims}{dur_txt} | {file_size_mb:.1f} MB\n"
         f"⏱️ الوقت المتوقع: <b>{est_time}</b> | رصيدك: <b>{user['credits']}</b>\n\n"
-        "اضغط الزر بالأسفل لرفع الفريمات إلى <b>60 FPS</b>:",
+        "اختر المطلوب:",
         parse_mode="HTML",
         reply_markup=kb,
     )
@@ -1260,11 +1280,11 @@ async def cb_rate(callback: CallbackQuery):
         pass
 
 
-@router.callback_query(F.data.startswith("fps60:"))
-async def handle_fps60_choice(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("proc:"))
+async def handle_process_choice(callback: CallbackQuery):
     global consecutive_fal_errors, maintenance_mode
     cleanup_pending_videos()
-    token = callback.data.split(":")[1]
+    _, mode, token = callback.data.split(":")
     user_id = callback.from_user.id
 
     job = pending_videos.get(token)
@@ -1276,8 +1296,17 @@ async def handle_fps60_choice(callback: CallbackQuery):
         await callback.answer("عندك مقطع قيد المعالجة حالياً، انتظر يخلص.", show_alert=True)
         return
 
-    cost = job.get("cost") or (COST_60_FPS * (2 if job["duration"] > SHORT_VIDEO_LIMIT else 1))
-    mode_label = "60 FPS"
+    multiplier = 2 if job["duration"] > SHORT_VIDEO_LIMIT else 1
+    is_4k = mode == "4k"
+    if is_4k:
+        cost = job.get("cost_4k") or (COST_4K * multiplier)
+        mode_label = "4K حقيقي"
+        upscale_factor = job.get("upscale_factor") or resolve_4k_upscale_factor(job.get("width", 0), job.get("height", 0))
+        fal_args_extra = {"upscale_factor": upscale_factor}
+    else:
+        cost = job.get("cost_fps") or (COST_60_FPS * multiplier)
+        mode_label = "60 FPS"
+        fal_args_extra = {"upscale_factor": 1, "target_fps": 60}
 
     user, _ = await get_or_create_user(user_id)
     if user["credits"] < cost:
@@ -1292,7 +1321,7 @@ async def handle_fps60_choice(callback: CallbackQuery):
     active_jobs.add(user_id)
     await callback.answer()
     status_msg = await callback.message.edit_text(
-        "⏳ <b>[██░░░░░░░░] 20% — جاري تجهيز المقطع لرفع الفريمات (60 FPS)...</b>",
+        f"⏳ <b>[██░░░░░░░░] 20% — جاري تجهيز المقطع ({mode_label})...</b>",
         parse_mode="HTML",
     )
 
@@ -1306,7 +1335,7 @@ async def handle_fps60_choice(callback: CallbackQuery):
             del buf
 
             await status_msg.edit_text(
-                "🚀 <b>[██████░░░░] 60% — جاري رفع الفريمات إلى 60 FPS...</b>",
+                f"🚀 <b>[██████░░░░] 60% — جاري المعالجة بالذكاء الاصطناعي ({mode_label})...</b>",
                 parse_mode="HTML",
             )
 
@@ -1317,7 +1346,7 @@ async def handle_fps60_choice(callback: CallbackQuery):
             last_err = None
             for attempt in range(2):
                 try:
-                    args = {"video_url": uploaded_url, "H264_output": True, "upscale_factor": 1, "target_fps": 60}
+                    args = {"video_url": uploaded_url, "H264_output": True, **fal_args_extra}
                     result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
                     video_obj = result.get("video") if isinstance(result, dict) else None
                     output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
@@ -1344,7 +1373,7 @@ async def handle_fps60_choice(callback: CallbackQuery):
                 await notify_admin("🚨 <b>تنبيه عاجل:</b> فشلت 3 مقاطع متتالية! تم تفعيل وضع الصيانة تلقائياً لحماية البوت. تأكد من رصيد fal.ai.")
 
             await status_msg.edit_text(
-                "❌ حدث خطأ أثناء رفع الفريمات، <b>تم إرجاع رصيدك تلقائياً</b>.\n"
+                "❌ حدث خطأ أثناء المعالجة، <b>تم إرجاع رصيدك تلقائياً</b>.\n"
                 "جرب إرسال المقطع مرة ثانية أو تأكد إنه بصيغة MP4 سليمة.",
                 parse_mode="HTML",
             )
@@ -1378,7 +1407,7 @@ async def handle_fps60_choice(callback: CallbackQuery):
         )
 
         caption = (
-            "✅ <b>تم رفع المقطع إلى 60 FPS بنجاح!</b>\n"
+            f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n"
             f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n\n"
             "🎬 <b>طريقة النشر في تيك توك:</b>\n"
             f"1. أرسل المقطع للموقع: <code>{PURESMOOTHY_URL}</code>\n"
@@ -1388,27 +1417,28 @@ async def handle_fps60_choice(callback: CallbackQuery):
         )
 
         sent = False
-        try:
-            await bot.send_video(
-                chat_id=callback.message.chat.id,
-                video=output_url,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=result_kb,
-            )
-            sent = True
-        except Exception:
+        if not is_4k:
             try:
                 await bot.send_video(
                     chat_id=callback.message.chat.id,
-                    video=URLInputFile(output_url, filename="serv_60fps.mp4"),
+                    video=output_url,
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=result_kb,
                 )
                 sent = True
             except Exception:
-                pass
+                try:
+                    await bot.send_video(
+                        chat_id=callback.message.chat.id,
+                        video=URLInputFile(output_url, filename="serv_60fps.mp4"),
+                        caption=caption,
+                        parse_mode="HTML",
+                        reply_markup=result_kb,
+                    )
+                    sent = True
+                except Exception:
+                    pass
 
         if not sent:
             dl_kb = InlineKeyboardMarkup(
@@ -1425,8 +1455,8 @@ async def handle_fps60_choice(callback: CallbackQuery):
             await bot.send_message(
                 chat_id=callback.message.chat.id,
                 text=(
-                    "✅ <b>تم رفع المقطع إلى 60 FPS بنجاح!</b>\n\n"
-                    "📦 حجم الملف أكبر من حد تليجرام، اضغط الزر تحت لتحميله بدون ضغط.\n\n"
+                    f"✅ <b>تمت المعالجة ({mode_label}) بنجاح!</b>\n\n"
+                    "📦 اضغط الزر تحت لتحميل الفيديو بدقته الكاملة دون ضغط تليجرام.\n\n"
                     "📲 <b>طريقة الحفظ في جوالك:</b>\n"
                     "1️⃣ اضغط <b>تحميل الفيديو</b> بالأسفل.\n"
                     "2️⃣ اضغط <b>المشاركة (Share)</b> ← <b>حفظ في الملفات (Save to Files)</b>.\n"
