@@ -5,7 +5,6 @@ import io
 import logging
 import os
 import secrets
-import tempfile
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
@@ -60,13 +59,10 @@ MAX_DURATION = 30
 SHORT_VIDEO_LIMIT = 15
 MAX_FILE_SIZE_MB = 20
 COST_60_FPS = 1
-COST_UPSCALE_ONLY = 1
-COST_CLARITY_ONLY = 1
 TIKTOK_REWARD_CREDITS = 5
 REFERRALS_NEEDED = 3
 DAILY_POINTS_GOAL = 5
 MAX_CONCURRENT_JOBS = 2
-CLARITY_STRENGTH = 0.35
 PENDING_TTL_SECONDS = 600
 
 if not BOT_TOKEN:
@@ -158,71 +154,26 @@ def cleanup_pending_videos():
         pending_videos.pop(k, None)
 
 
-def build_video_options_kb(token: str, multiplier: int) -> InlineKeyboardMarkup:
-    c60 = COST_60_FPS * multiplier
-    c_up = COST_UPSCALE_ONLY * multiplier
-    c_clear = COST_CLARITY_ONLY * multiplier
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 60 FPS ({c60} تحسين)", callback_data=f"proc:fps60:{token}")],
-            [InlineKeyboardButton(text=f"🔍 رفع الجودة 2x فقط ({c_up} تحسين)", callback_data=f"proc:up2x:{token}")],
-            [InlineKeyboardButton(text=f"✨ توضيح وتفاصيل DLSS Style ({c_clear} تحسين)", callback_data=f"proc:clarity:{token}")],
-            [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
-        ]
+def tiktok_60fps_guide_text() -> str:
+    support_handle = SUPPORT_USER.lstrip("@")
+    return (
+        "🎬 <b>شرح نشر مقطع 60 فريم في تيك توك</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"1️⃣ أرسل المقطع للموقع: <code>{PURESMOOTHY_URL}</code>\n"
+        "2️⃣ بعدها احفظ المقطع في <b>الملفات</b>.\n"
+        "3️⃣ روح المتصفح (<b>سفاري</b>) وادخل تيك توك من هناك ونزّل المقطع، وأضف <b>بس وصف</b> والباقي خليه نفسه.\n\n"
+        f"❓ إذا ما فهمت أرسل لي تليجرام @{support_handle} وأنا بشرح لك."
     )
 
 
-async def enhance_clarity_tiktok(video_bytes: bytes, strength: float = CLARITY_STRENGTH) -> bytes:
-    """توضيح التفاصيل وإبراز الحواف وتوازن الألوان عبر FFmpeg مع رجوع آمن عند أي تعثر."""
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = os.path.join(tmpdir, "in.mp4")
-            out_path = os.path.join(tmpdir, "clear_out.mp4")
-
-            with open(in_path, "wb") as f:
-                f.write(video_bytes)
-
-            vf_chain = f"cas={strength},eq=contrast=1.06:saturation=1.08:brightness=0.01"
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                in_path,
-                "-vf",
-                vf_chain,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "19",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                "-c:a",
-                "copy",
-                out_path,
-            ]
-
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await proc.communicate()
-
-            if proc.returncode != 0 or not os.path.exists(out_path):
-                logger.warning("Clarity FFmpeg fallback: %s", stderr.decode(errors="ignore")[-250:])
-                return video_bytes
-
-            with open(out_path, "rb") as f:
-                out_bytes = f.read()
-
-            return out_bytes if out_bytes else video_bytes
-    except Exception as e:
-        logger.warning("Clarity exception fallback: %s", e)
-        return video_bytes
+def tiktok_60fps_guide_kb() -> InlineKeyboardMarkup:
+    support_handle = SUPPORT_USER.lstrip("@")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🌐 فتح الموقع (PureSmoothy)", url=PURESMOOTHY_URL)],
+            [InlineKeyboardButton(text="📩 التواصل للشرح (@serv_store)", url=f"https://t.me/{support_handle}")],
+        ]
+    )
 
 
 # ====== قاعدة البيانات وترقيتها التلقائية ======
@@ -434,7 +385,10 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📅 مكافأة يومية", callback_data="menu_daily"),
             InlineKeyboardButton(text="🗂️ سجل مقاطعي", callback_data="menu_history"),
         ],
-        [InlineKeyboardButton(text="📱 شرح الحفظ (آيفون/أندرويد)", callback_data="menu_help")],
+        [
+            InlineKeyboardButton(text="📱 شرح الحفظ (آيفون/أندرويد)", callback_data="menu_help"),
+            InlineKeyboardButton(text="🌐 شرح نشر 60 فريم تيك توك", callback_data="menu_tiktok_guide"),
+        ],
     ]
     if is_admin(user_id):
         rows.append([InlineKeyboardButton(text="🛠️ لوحة تحكم الأدمن", callback_data="admin_panel")])
@@ -479,19 +433,16 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
 
     trial_note = (
         "🎁 <b>تجربة مجانية متاحة:</b> 1 تحسين لرفع الفريمات إلى 60 FPS (لمقطع حتى 15 ثانية).\n"
-        f"🎬 أو احصل على <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b> بنشر مقطع تيك توك عن البوت.\n\n"
+        f"🎬 أو احصل على <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b> إذا نزلت مقطع تيك توك يتكلم عن البوت.\n\n"
         if not user["is_paid"] and user["credits"] > 0
         else ""
     )
 
     text = (
-        "✨ <b>متجر سيرف (SERV) — رفع الفريمات والجودة (Topaz AI)</b>\n"
+        "✨ <b>متجر سيرف (SERV) — بوت رفع الفريمات إلى 60 FPS</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{trial_note}"
-        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) واختر:\n"
-        "• <b>60 FPS</b> لحركة ناعمة\n"
-        "• <b>رفع الجودة 2x فقط</b> لتصفية التفاصيل\n"
-        "• <b>توضيح وتفاصيل DLSS Style</b> لإبراز الحواف والإضاءة\n\n"
+        "🎬 أرسل أي مقطع فيديو (أو كملف <b>Document</b> بدون ضغط) لرفعه إلى <b>60 FPS</b> بحركة ناعمة.\n\n"
         f"💳 <b>رصيدك الحالي:</b> <b>{user['credits']} تحسين</b>\n"
         f"⏱️ <b>أقصى مدة:</b> <b>{MAX_DURATION} ثانية</b>\n"
         f"🆔 <b>رقم حسابك:</b> <code>{user_id}</code>"
@@ -507,6 +458,17 @@ async def cb_check_sub(callback: CallbackQuery):
         await callback.answer("لم تشترك في القناة بعد!", show_alert=True)
 
 
+@router.callback_query(F.data == "menu_tiktok_guide")
+async def cb_tiktok_guide(callback: CallbackQuery):
+    await callback.message.answer(
+        tiktok_60fps_guide_text(),
+        parse_mode="HTML",
+        reply_markup=tiktok_60fps_guide_kb(),
+        disable_web_page_preview=True,
+    )
+    await callback.answer()
+
+
 @router.callback_query(F.data == "menu_tiktok_reward")
 async def cb_tiktok_reward(callback: CallbackQuery, state: FSMContext):
     support_handle = SUPPORT_USER.lstrip("@")
@@ -519,8 +481,7 @@ async def cb_tiktok_reward(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         f"🎬 <b>مكافأة مقطع تيك توك (+{TIKTOK_REWARD_CREDITS} تحسينات)</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"1️⃣ انشر مقطعاً على <b>تيك توك</b> يوضّح تجربة البوت أو النتيجة واذكر فيه <b>سيرف (SERV)</b>.\n"
-        "2️⃣ أرسل <b>رابط المقطع المنشور</b> هنا الآن ليتم إرساله للإدارة واعتماد رصيدك بعد التحقق.\n\n"
+        "إذا نزلت مقطع على <b>تيك توك</b> يتكلم عن البوت، أرسل <b>رابط المقطع</b> هنا الآن ليتم إرساله للإدارة واعتماد <b>+5 تحسينات</b> لحسابك بعد التحقق.\n\n"
         "💡 <i>أرسل الرابط مباشرة في رسالة، أو أرسل /start للإلغاء.</i>",
         parse_mode="HTML",
         reply_markup=kb,
@@ -582,12 +543,12 @@ async def cb_subscribe(callback: CallbackQuery):
         "• <b>5$</b>  ⬅️  <b>6 تحسينات</b> (~0.83$ / تحسين)\n"
         "• <b>10$</b> ⬅️  <b>13 تحسين</b> (~0.77$ / تحسين)\n"
         "• <b>20$</b> ⬅️  <b>28 تحسين</b> 🔥 (~0.71$ / تحسين — الأوفر)\n\n"
-        "⚡ <b>تكلفة التحسين حسب مدة المقطع:</b>\n"
-        "• حتى 15 ثانية: <b>60 FPS</b> (1) | <b>رفع الجودة 2x فقط</b> (1) | <b>توضيح وتفاصيل</b> (1)\n"
-        "• من 16 إلى 30 ثانية: ضعف التكلفة تلقائياً\n\n"
+        "⚡ <b>تكلفة رفع الفريمات (60 FPS):</b>\n"
+        "• حتى 15 ثانية: <b>1 تحسين</b>\n"
+        "• من 16 إلى 30 ثانية: <b>2 تحسين</b>\n\n"
         f"🏦 <b>بيانات التحويل (اضغط للنسخ):</b>\n{BANK_INFO}\n\n"
         "📋 <b>رسالة جاهزة للنسخ مع الإيصال:</b>\n"
-        f"<code>طلب باقة تحسينات | الآيدي: {uid}</code>\n\n"
+        f"<code>طلب باقة 60 FPS | الآيدي: {uid}</code>\n\n"
         f"📩 أرسل الإيصال مع الرسالة أعلاه إلى: @{support_handle}"
     )
     kb = InlineKeyboardMarkup(
@@ -1227,7 +1188,7 @@ async def handle_video(message: Message):
     if user["credits"] <= 0:
         await message.answer(
             "⚠️ <b>رصيدك انتهى (0 تحسين).</b>\n"
-            f"اشترِ باقة من <b>سيرف (SERV)</b>، أو ادعُ أصدقاءك، أو انشر مقطع تيك توك عن البوت لتحصل على <b>+{TIKTOK_REWARD_CREDITS} تحسينات</b>!",
+            f"احصل على رصيد من باقات <b>سيرف (SERV)</b>، أو بدعوة أصدقاءك، أو بنشر مقطع تيك توك يتكلم عن البوت (+{TIKTOK_REWARD_CREDITS} تحسينات).",
             parse_mode="HTML",
             reply_markup=main_menu_kb(user_id),
         )
@@ -1243,14 +1204,23 @@ async def handle_video(message: Message):
         return
 
     multiplier = 2 if duration > SHORT_VIDEO_LIMIT else 1
+    cost = COST_60_FPS * multiplier
+
     token = secrets.token_hex(4)
     pending_videos[token] = {
         "user_id": user_id,
         "file_id": media.file_id,
         "duration": duration,
-        "multiplier": multiplier,
+        "cost": cost,
         "created_at": time.monotonic(),
     }
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🚀 رفع إلى 60 FPS ({cost} تحسين)", callback_data=f"fps60:{token}")],
+            [InlineKeyboardButton(text="❌ إلغاء", callback_data=f"cancel:{token}")],
+        ]
+    )
 
     dims = f"{width}x{height} | " if width and height else ""
     dur_txt = f"{duration} ثانية" if duration else "ملف أصلي (بدون ضغط)"
@@ -1259,9 +1229,9 @@ async def handle_video(message: Message):
     await message.reply(
         f"🎬 <b>تفاصيل المقطع:</b> {dims}{dur_txt} | {file_size_mb:.1f} MB\n"
         f"⏱️ الوقت المتوقع: <b>{est_time}</b> | رصيدك: <b>{user['credits']}</b>\n\n"
-        "اختر نوع التحسين المطلوب:",
+        "اضغط الزر بالأسفل لرفع الفريمات إلى <b>60 FPS</b>:",
         parse_mode="HTML",
-        reply_markup=build_video_options_kb(token, multiplier),
+        reply_markup=kb,
     )
 
 
@@ -1290,36 +1260,24 @@ async def cb_rate(callback: CallbackQuery):
         pass
 
 
-@router.callback_query(F.data.startswith("proc:"))
-async def handle_process_choice(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("fps60:"))
+async def handle_fps60_choice(callback: CallbackQuery):
     global consecutive_fal_errors, maintenance_mode
     cleanup_pending_videos()
-    _, mode, token = callback.data.split(":")
+    token = callback.data.split(":")[1]
     user_id = callback.from_user.id
 
     job = pending_videos.get(token)
     if not job or job["user_id"] != user_id:
-        await callback.answer("انتهت صلاحية هذا المقطع، أرسله من جديد.", show_alert=True)
+        await callback.answer("انتهت صلاحية هذا الطلب، أرسل الفيديو من جديد.", show_alert=True)
         return
 
     if user_id in active_jobs:
         await callback.answer("عندك مقطع قيد المعالجة حالياً، انتظر يخلص.", show_alert=True)
         return
 
-    multiplier = job.get("multiplier") or (2 if job["duration"] > SHORT_VIDEO_LIMIT else 1)
-    is_clarity_mode = mode == "clarity"
-    if mode == "up2x":
-        fal_args_extra = {"upscale_factor": 2}
-        cost = COST_UPSCALE_ONLY * multiplier
-        mode_label = "رفع الجودة 2x"
-    elif is_clarity_mode:
-        fal_args_extra = None
-        cost = COST_CLARITY_ONLY * multiplier
-        mode_label = "توضيح وتفاصيل (DLSS Style)"
-    else:
-        fal_args_extra = {"upscale_factor": 1, "target_fps": 60}
-        cost = COST_60_FPS * multiplier
-        mode_label = "60 FPS"
+    cost = job.get("cost") or (COST_60_FPS * (2 if job["duration"] > SHORT_VIDEO_LIMIT else 1))
+    mode_label = "60 FPS"
 
     user, _ = await get_or_create_user(user_id)
     if user["credits"] < cost:
@@ -1330,16 +1288,15 @@ async def handle_process_choice(callback: CallbackQuery):
         await callback.answer(f"رصيدك غير كافٍ (تحتاج {cost} تحسين).", show_alert=True)
         return
 
-    job["created_at"] = time.monotonic()
+    pending_videos.pop(token, None)
     active_jobs.add(user_id)
     await callback.answer()
     status_msg = await callback.message.edit_text(
-        f"⏳ <b>[██░░░░░░░░] 20% — جاري تجهيز المقطع ({mode_label})...</b>",
+        "⏳ <b>[██░░░░░░░░] 20% — جاري تجهيز المقطع لرفع الفريمات (60 FPS)...</b>",
         parse_mode="HTML",
     )
 
     output_url: Optional[str] = None
-    clarity_bytes: Optional[bytes] = None
     async with job_semaphore:
         try:
             buf = io.BytesIO()
@@ -1348,57 +1305,46 @@ async def handle_process_choice(callback: CallbackQuery):
             buf.close()
             del buf
 
-            if is_clarity_mode:
-                await status_msg.edit_text(
-                    "✨ <b>[██████░░░░] 60% — جاري تطبيق التوضيح وإبراز التفاصيل...</b>",
-                    parse_mode="HTML",
-                )
-                clarity_bytes = await enhance_clarity_tiktok(video_bytes)
-                del video_bytes
-                gc.collect()
-                output_url = PURESMOOTHY_URL
-            else:
-                await status_msg.edit_text(
-                    f"🚀 <b>[█████░░░░░] 50% — جاري الرفع والمعالجة بالذكاء الاصطناعي ({mode_label})...</b>",
-                    parse_mode="HTML",
-                )
+            await status_msg.edit_text(
+                "🚀 <b>[██████░░░░] 60% — جاري رفع الفريمات إلى 60 FPS...</b>",
+                parse_mode="HTML",
+            )
 
-                uploaded_url = await fal_client.upload_async(video_bytes, content_type="video/mp4")
-                del video_bytes
-                gc.collect()
+            uploaded_url = await fal_client.upload_async(video_bytes, content_type="video/mp4")
+            del video_bytes
+            gc.collect()
 
-                last_err = None
-                for attempt in range(2):
-                    try:
-                        args = {"video_url": uploaded_url, "H264_output": True, **(fal_args_extra or {})}
-                        result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
-                        video_obj = result.get("video") if isinstance(result, dict) else None
-                        output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
-                        if output_url:
-                            break
-                        raise RuntimeError(f"Unexpected fal.ai response: {result}")
-                    except Exception as err:
-                        last_err = err
-                        if attempt == 0:
-                            await asyncio.sleep(3)
-                if not output_url:
-                    raise last_err
+            last_err = None
+            for attempt in range(2):
+                try:
+                    args = {"video_url": uploaded_url, "H264_output": True, "upscale_factor": 1, "target_fps": 60}
+                    result = await fal_client.subscribe_async(FAL_MODEL, arguments=args)
+                    video_obj = result.get("video") if isinstance(result, dict) else None
+                    output_url = video_obj.get("url") if isinstance(video_obj, dict) else None
+                    if output_url:
+                        break
+                    raise RuntimeError(f"Unexpected fal.ai response: {result}")
+                except Exception as err:
+                    last_err = err
+                    if attempt == 0:
+                        await asyncio.sleep(3)
+            if not output_url:
+                raise last_err
 
-                consecutive_fal_errors = 0
+            consecutive_fal_errors = 0
 
         except Exception as e:
             logger.exception("Processing failed for user %s: %s", user_id, e)
             record_error(f"User {user_id}: {e}")
             await refund_credits(user_id, cost)
-            if not is_clarity_mode:
-                consecutive_fal_errors += 1
+            consecutive_fal_errors += 1
             await notify_admin(f"⚠️ <b>خطأ معالجة</b> للمستخدم <code>{user_id}</code>:\n<code>{str(e)[:400]}</code>")
             if consecutive_fal_errors >= 3:
                 maintenance_mode = True
                 await notify_admin("🚨 <b>تنبيه عاجل:</b> فشلت 3 مقاطع متتالية! تم تفعيل وضع الصيانة تلقائياً لحماية البوت. تأكد من رصيد fal.ai.")
 
             await status_msg.edit_text(
-                "❌ حدث خطأ أثناء معالجة المقطع، <b>تم إرجاع رصيدك تلقائياً</b>.\n"
+                "❌ حدث خطأ أثناء رفع الفريمات، <b>تم إرجاع رصيدك تلقائياً</b>.\n"
                 "جرب إرسال المقطع مرة ثانية أو تأكد إنه بصيغة MP4 سليمة.",
                 parse_mode="HTML",
             )
@@ -1416,21 +1362,14 @@ async def handle_process_choice(callback: CallbackQuery):
                 "INSERT INTO history (user_id, mode, output_url) VALUES ($1, $2, $3) RETURNING id",
                 user_id,
                 mode_label,
-                output_url or PURESMOOTHY_URL,
+                output_url,
             )
 
-        c60 = COST_60_FPS * multiplier
-        c_up = COST_UPSCALE_ONLY * multiplier
-        c_clear = COST_CLARITY_ONLY * multiplier
-
+        support_handle = SUPPORT_USER.lstrip("@")
         result_kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
-                [
-                    InlineKeyboardButton(text=f"🔁 60 FPS ({c60})", callback_data=f"proc:fps60:{token}"),
-                    InlineKeyboardButton(text=f"🔁 2x ({c_up})", callback_data=f"proc:up2x:{token}"),
-                ],
-                [InlineKeyboardButton(text=f"🔁 توضيح DLSS Style ({c_clear})", callback_data=f"proc:clarity:{token}")],
+                [InlineKeyboardButton(text="🌐 فتح الموقع (PureSmoothy)", url=PURESMOOTHY_URL)],
+                [InlineKeyboardButton(text="📩 التواصل للشرح (@serv_store)", url=f"https://t.me/{support_handle}")],
                 [
                     InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                     InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
@@ -1439,70 +1378,44 @@ async def handle_process_choice(callback: CallbackQuery):
         )
 
         caption = (
-            "📋 <b>تقرير المعالجة — سيرف (SERV)</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"• الوضع: <b>{mode_label}</b>\n"
-            f"• المخصوم: <b>{cost} تحسين</b> | المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n"
-            "💡 لتثبيت البت على 15000 قبل تيك توك استخدم زر PureSmoothy.\n"
-            "🔁 أزرار التجربة الأخرى على نفس المقطع تسحب رصيدها الموضح."
+            "✅ <b>تم رفع المقطع إلى 60 FPS بنجاح!</b>\n"
+            f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}\n\n"
+            "🎬 <b>طريقة النشر في تيك توك:</b>\n"
+            f"1. أرسل المقطع للموقع: <code>{PURESMOOTHY_URL}</code>\n"
+            "2. بعدها احفظه في <b>الملفات</b>.\n"
+            "3. روح المتصفح (<b>سفاري</b>) وادخل تيك توك من هناك ونزّل المقطع، وأضف <b>بس وصف</b> والباقي خليه نفسه.\n"
+            f"❓ إذا ما فهمت أرسل لي تليجرام @{support_handle} وأنا بشرح لك."
         )
 
         sent = False
-        if clarity_bytes:
+        try:
+            await bot.send_video(
+                chat_id=callback.message.chat.id,
+                video=output_url,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=result_kb,
+            )
+            sent = True
+        except Exception:
             try:
                 await bot.send_video(
                     chat_id=callback.message.chat.id,
-                    video=BufferedInputFile(clarity_bytes, filename="serv_clarity_dlss.mp4"),
+                    video=URLInputFile(output_url, filename="serv_60fps.mp4"),
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=result_kb,
                 )
                 sent = True
             except Exception:
-                try:
-                    await bot.send_document(
-                        chat_id=callback.message.chat.id,
-                        document=BufferedInputFile(clarity_bytes, filename="serv_clarity_dlss.mp4"),
-                        caption=caption,
-                        parse_mode="HTML",
-                        reply_markup=result_kb,
-                    )
-                    sent = True
-                except Exception:
-                    pass
-        elif output_url:
-            try:
-                await bot.send_video(
-                    chat_id=callback.message.chat.id,
-                    video=output_url,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=result_kb,
-                )
-                sent = True
-            except Exception:
-                try:
-                    await bot.send_video(
-                        chat_id=callback.message.chat.id,
-                        video=URLInputFile(output_url, filename=f"serv_{mode}.mp4"),
-                        caption=caption,
-                        parse_mode="HTML",
-                        reply_markup=result_kb,
-                    )
-                    sent = True
-                except Exception:
-                    pass
+                pass
 
-        if not sent and output_url:
+        if not sent:
             dl_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="⬇️ تحميل الفيديو بالجودة الأصلية الكاملة", url=output_url)],
-                    [InlineKeyboardButton(text="🎛️ ضبط البت 15000 لتيك توك (PureSmoothy)", url=PURESMOOTHY_URL)],
-                    [
-                        InlineKeyboardButton(text=f"🔁 60 FPS ({c60})", callback_data=f"proc:fps60:{token}"),
-                        InlineKeyboardButton(text=f"🔁 2x ({c_up})", callback_data=f"proc:up2x:{token}"),
-                    ],
-                    [InlineKeyboardButton(text=f"🔁 توضيح DLSS Style ({c_clear})", callback_data=f"proc:clarity:{token}")],
+                    [InlineKeyboardButton(text="🌐 فتح الموقع (PureSmoothy)", url=PURESMOOTHY_URL)],
+                    [InlineKeyboardButton(text="📩 التواصل للشرح (@serv_store)", url=f"https://t.me/{support_handle}")],
                     [
                         InlineKeyboardButton(text="👍 ممتاز", callback_data=f"rate:{hist_id}:1"),
                         InlineKeyboardButton(text="👎 غير مرضي", callback_data=f"rate:{hist_id}:-1"),
@@ -1512,17 +1425,16 @@ async def handle_process_choice(callback: CallbackQuery):
             await bot.send_message(
                 chat_id=callback.message.chat.id,
                 text=(
-                    "📋 <b>تقرير المعالجة — سيرف (SERV)</b>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"• الوضع: <b>{mode_label}</b>\n"
-                    "📦 حجم الملف أكبر من حد تليجرام بسبب الدقة العالية، اضغط الزر تحت لتحميله بدون ضغط.\n\n"
+                    "✅ <b>تم رفع المقطع إلى 60 FPS بنجاح!</b>\n\n"
+                    "📦 حجم الملف أكبر من حد تليجرام، اضغط الزر تحت لتحميله بدون ضغط.\n\n"
                     "📲 <b>طريقة الحفظ في جوالك:</b>\n"
                     "1️⃣ اضغط <b>تحميل الفيديو</b> بالأسفل.\n"
                     "2️⃣ اضغط <b>المشاركة (Share)</b> ← <b>حفظ في الملفات (Save to Files)</b>.\n"
                     "3️⃣ افتح <b>الملفات</b> ← اضغط الفيديو ← <b>حفظ الفيديو</b> للاستوديو.\n\n"
-                    "💡 لتثبيت البت على 15000 قبل تيك توك، افتح <b>PureSmoothy</b> من الزر بالأسفل.\n"
+                    "🎬 <b>طريقة النشر في تيك توك:</b>\n"
+                    f"أرسل المقطع للموقع ({PURESMOOTHY_URL}) بعدها احفظه بالملفات، ثم روح المتصفح (سفاري) وادخل تيك توك من هناك ونزّل المقطع وأضف <b>بس وصف</b> والباقي خليه نفسه، وإذا ما فهمت أرسل لي تليجرام @{support_handle} وأنا بشرح لك.\n"
                     "⚠️ <i>احفظ المقطع الآن لأن الرابط مؤقت.</i>\n"
-                    f"• المخصوم: <b>{cost} تحسين</b> | المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
+                    f"• رصيدك المتبقي: <b>{rem_credits} تحسين</b>{low_note}"
                 ),
                 parse_mode="HTML",
                 reply_markup=dl_kb,
@@ -1533,7 +1445,6 @@ async def handle_process_choice(callback: CallbackQuery):
         except Exception:
             pass
     finally:
-        clarity_bytes = None
         active_jobs.discard(user_id)
         gc.collect()
 
